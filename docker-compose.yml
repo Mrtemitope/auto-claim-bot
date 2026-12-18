@@ -11,8 +11,11 @@ services:
     # Restart policy: always restart unless manually stopped
     restart: unless-stopped
     
-    # Load environment variables from .env file
+    # Load secrets from .env. HEADLESS here wins, because a container has no desktop.
     env_file: .env
+    environment:
+      HEADLESS: "true"
+      PYTHONUNBUFFERED: "1"
     
     # Mount volumes for persistent data
     volumes:

@@ -10,7 +10,7 @@ COPY requirements.txt .
 # Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy bot code
+# Copy the operator. guidelines.json lives inside this tree.
 COPY bot/ ./bot/
 
 # Create directories for data and logs

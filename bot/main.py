@@ -1,59 +1,319 @@
 import asyncio
+import threading
+import sys
 from loguru import logger
+from playwright.async_api import Page
+
 from .browser import create_browser
-from .claimer import login, claim_loop
-from .notifier import notify_startup, notify_error
+from .claimer import (
+    login, 
+    check_and_claim, 
+    notify_error, 
+    load_claimed_words, 
+    save_claimed_words,
+    get_actual_claimed_words_from_portal
+)
+from .translator.job_kind import is_scoring_job
+from .translator.job_processor import JobProcessor
+from .translator.notifier import notify_job_completed, notify_session_summary
+from .translator.qa_automation import QAAutomation
+from .translator.scoring_job import work_scoring_job
+from .translator.segment_processor import SegmentProcessor
+from .notifier import (
+    notify_startup, 
+    notify_word_limit_reached, 
+    notify_claiming_resumed
+)
 from . import config
 
-async def main():
-    logger.info(" Starting Auto-Claim Bot...")
-    await notify_startup()
+WORD_LIMIT = 20000  # The threshold to switch from claiming to processing
+current_mode = "claiming"  # Default mode
 
+def mode_switcher_thread():
+    """Listen for keyboard input to switch modes"""
+    print("\n" + "="*50)
+    print("🎮 CONTROLS:")
+    print("  Press 'M' + Enter to switch modes")
+    print("  Press 'Q' + Enter to quit")
+    print("="*50 + "\n")
+    
     while True:
+        try:
+            user_input = input().strip().lower()
+            global current_mode
+            if user_input == 'm':
+                current_mode = "processing" if current_mode == "claiming" else "claiming"
+                logger.info(f"🔄 MODE SWITCHED TO: {current_mode.upper()}")
+            elif user_input == 'q':
+                logger.info("👋 Quitting bot...")
+                sys.exit(0)
+        except Exception:
+            pass
+
+async def process_all_available_jobs(page: Page) -> dict[str, int]:
+    """Work EVERY available job until the queue is empty, then return totals."""
+    processor = JobProcessor(page)
+    attempted: set[str] = set()
+    completed = 0
+    skipped = 0
+    pages_scanned = 0
+    jobs_processed = 0
+
+    # Loop until no more jobs can be opened on any page
+    while True:
+        opened = await processor.open_next_job(attempted)
+        if not opened:
+            # No more jobs on this page, try next page
+            if await processor.go_to_next_page():
+                pages_scanned += 1
+                continue
+            # No more pages or no jobs at all
+            break
+
+        outcome = await _work_open_job(processor.page, processor, opened)
+        if outcome == "completed":
+            completed += 1
+        else:
+            skipped += 1
+        
+        jobs_processed += 1
+
+    await notify_session_summary(completed, skipped)
+    return {"completed": completed, "skipped": skipped, "processed": jobs_processed}
+
+async def _work_open_job(page: Page, processor: JobProcessor, opened: dict) -> str:
+    """Run one open job. Scoring jobs branch; MTPE stays on the DeepL path."""
+    label = str(opened.get("label") or opened.get("title") or "job")
+    kind = str(opened.get("kind") or ("scoring" if is_scoring_job(label) else "mtpe"))
+    logger.info(f"Processing job: {label} | kind={kind}")
+
+    if kind == "scoring":
+        try:
+            outcome = await work_scoring_job(page, processor, opened)
+            await notify_job_completed(
+                f"[scoring] {label}",
+                int(opened.get("segments_found") or 0),
+                outcome == "completed",
+                outcome,
+            )
+            return outcome
+        except Exception as exc:
+            logger.error(f"Scoring job failed: {label}: {exc}")
+            await notify_error(f"Scoring job failed: {label}: {exc}")
+            await processor.return_to_jobs()
+            await notify_job_completed(
+                f"[scoring] {label}",
+                int(opened.get("segments_found") or 0),
+                False,
+                "skipped",
+            )
+            return "skipped"
+
+    return await _work_mtpe_job(page, processor, opened, label)
+
+
+async def _work_mtpe_job(
+    page: Page,
+    processor: JobProcessor,
+    opened: dict,
+    label: str,
+) -> str:
+    """Ordinary MTPE: DeepL fill, portal QA, confirm, Complete."""
+    segments_found = 0
+    qa_passed = False
+
+    try:
+        segment_processor = SegmentProcessor(page)
+        segments = await segment_processor.extract_segments()
+        segments_found = len(segments)
+        logger.info(f"Extracted {segments_found} segments.")
+        if not segments:
+            logger.warning("No segments found. Leaving this job uncompleted.")
+            await processor.return_to_jobs()
+            await notify_job_completed(label, 0, False, "skipped")
+            return "skipped"
+
+        translated = await segment_processor.translate_all_segments(segments)
+        filled = await segment_processor.fill_all_segments(translated)
+        if filled != len(translated):
+            logger.warning("Not every segment was filled. Leaving this job uncompleted.")
+            await processor.return_to_jobs()
+            await notify_job_completed(label, segments_found, False, "skipped")
+            return "skipped"
+
+        qa_passed = await QAAutomation(page).run_qa_and_fix_errors()
+        if not qa_passed:
+            logger.warning("QA did not pass. Leaving this job uncompleted.")
+            await processor.return_to_jobs()
+            await notify_job_completed(label, segments_found, False, "skipped")
+            return "skipped"
+
+        await segment_processor.confirm_open_segments()
+        qa = QAAutomation(page)
+        logger.info("Running final QA after confirm...")
+        qa_passed = await qa.run_qa_and_fix_errors()
+        if not qa_passed:
+            logger.warning("Final QA still has errors. Leaving this job uncompleted.")
+            await processor.return_to_jobs()
+            await notify_job_completed(label, segments_found, False, "skipped")
+            return "skipped"
+
+        qa_passed = await qa.reignore_and_run_qa()
+        if not qa_passed:
+            logger.warning("Last QA after ignore still has errors. Leaving this job uncompleted.")
+            await processor.return_to_jobs()
+            await notify_job_completed(label, segments_found, False, "skipped")
+            return "skipped"
+
+        finished = await processor.complete_current_job_and_return(str(opened.get("key") or ""))
+        if not finished:
+            logger.warning("QA passed, but Complete was not clicked. Leaving this job uncompleted.")
+            await notify_job_completed(label, segments_found, True, "skipped")
+            return "skipped"
+
+        await notify_job_completed(label, segments_found, True, "completed")
+        logger.info(f"✅ Completed job: {label}")
+        return "completed"
+
+    except Exception as exc:
+        logger.error(f"Job failed: {label}: {exc}")
+        await notify_error(f"Job failed: {label}: {exc}")
+        await processor.return_to_jobs()
+        await notify_job_completed(label, segments_found, qa_passed, "skipped")
+        return "skipped"
+
+async def unified_24_7_loop(page: Page) -> bool:
+    """Alternate between claiming and processing jobs until interrupted."""
+    global current_mode
+    logger.info("🚀 Starting 24/7 Unified Claim & Process Loop...")
+    check_count = 0
+    
+    while True:
+        try:
+            # Read mode from global variable
+            mode = current_mode
+            logger.info(f"🔧 Current bot mode: {mode.upper()}")
+            
+            # Get actual word count from portal
+            total_claimed_words = await get_actual_claimed_words_from_portal(page)
+            logger.info(f"📊 Current claimed words: {total_claimed_words} / {WORD_LIMIT}")
+
+            # Check if we should be in claiming mode
+            should_claim = (mode == "claiming" and total_claimed_words < WORD_LIMIT)
+            
+            # Check if we should be in processing mode
+            should_process = (mode == "processing" or total_claimed_words >= WORD_LIMIT)
+
+            if should_claim:
+                # --- CLAIMING PHASE ---
+                current_url = page.url.lower()
+                if "offers" not in current_url:
+                    logger.info("🔄 Navigating to Job Offers page to claim...")
+                    await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+                    await page.wait_for_timeout(3000)
+
+                check_count += 1
+                if check_count % 60 == 0:
+                    logger.info("🔄 Periodic hard reload of Offers page...")
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=30000)
+                        await page.wait_for_timeout(3000)
+                    except Exception as e:
+                        logger.warning(f"Periodic reload failed: {e}")
+                    check_count = 0
+
+                claimed, weighted_words = await check_and_claim(page)
+                if claimed:
+                    new_total = await get_actual_claimed_words_from_portal(page)
+                    save_claimed_words(new_total)
+                    logger.info(f"✅ Claimed {weighted_words} words. Total: {new_total}/{WORD_LIMIT}")
+                    await asyncio.sleep(config.CHECK_INTERVAL)
+                else:
+                    await asyncio.sleep(config.CHECK_INTERVAL)
+
+            elif should_process:
+                # --- PROCESSING PHASE ---
+                if total_claimed_words >= WORD_LIMIT:
+                    logger.info(f"🎯 Word limit ({WORD_LIMIT}) reached!")
+                else:
+                    logger.info(f"🔧 Manual mode switch to PROCESSING")
+                
+                await notify_word_limit_reached(total_claimed_words)
+                
+                processor = JobProcessor(page)
+                if not await processor.navigate_to_jobs():
+                    logger.error("Failed to navigate to Current Jobs. Reloading...")
+                    await page.reload()
+                    continue
+                
+                summary = await process_all_available_jobs(page)
+                logger.info(f"📊 Processing complete. Completed: {summary['completed']}, Skipped: {summary['skipped']}")
+                
+                # Reset after processing
+                save_claimed_words(0)
+                await notify_claiming_resumed()
+                logger.info("🔄 Queue cleared. Returning to claiming...")
+                check_count = 0
+
+        except Exception as e:
+            if "closed" in str(e).lower():
+                logger.warning("🚨 Browser closed unexpectedly. Restarting...")
+                return False
+            
+            logger.error(f"❌ Loop error: {e}")
+            await notify_error(f"Loop error: {e}")
+            await asyncio.sleep(10)
+
+async def main():
+    logger.info("Starting Auto-Claim & Work Bot (24/7 Unified Mode)...")
+    await notify_startup()
+    stop = False
+
+    # Start mode switcher thread
+    mode_thread = threading.Thread(target=mode_switcher_thread, daemon=True)
+    mode_thread.start()
+
+    while not stop:
         playwright = None
         browser = None
         context = None
-        page = None
+        restart_delay = 10
+        
         try:
-            logger.info(" Initializing stealth browser and logging in...")
+            logger.info("Initializing browser and logging in...")
             playwright, browser, context, page = await create_browser()
 
-            login_success = await login(page)
-
-            if not login_success:
-                logger.error(" Login failed - bot cannot continue")
+            if not await login(page):
+                logger.error("Login failed - bot cannot continue")
                 await notify_error("Login failed - retrying soon")
-                await context.close()
-                await browser.close()
-                await playwright.stop()
-                await asyncio.sleep(30)
+                restart_delay = 30
                 continue
 
-            restart_needed = await claim_loop(page)
-
-            if restart_needed is False:
-                logger.warning(" Claim loop ended. Restarting bot...")
+            # Start the unified 24/7 loop
+            loop_success = await unified_24_7_loop(page)
+            if not loop_success:
+                logger.warning("Unified loop exited. Restarting...")
+                restart_delay = 10
 
         except KeyboardInterrupt:
-            logger.info(" Bot stopped by user (CTRL+C)")
-            break
-        except Exception as e:
-            logger.error(f" Fatal error: {e}")
-            await notify_error(f"Fatal error: {e}")
-
+            logger.info("Bot stopped by user (CTRL+C)")
+            stop = True
+            restart_delay = 0
+        except Exception as exc:
+            logger.error(f"Fatal error: {exc}")
+            await notify_error(f"Fatal error: {exc}")
+            restart_delay = 30
         finally:
             try:
-                if context is not None:
-                    await context.close()
-                if browser is not None:
-                    await browser.close()
-                if playwright is not None:
-                    await playwright.stop()
+                if context is not None: await context.close()
+                if browser is not None: await browser.close()
+                if playwright is not None: await playwright.stop()
             except Exception:
                 pass
-
-            logger.info(" Waiting 10 seconds before restarting...")
-            await asyncio.sleep(10)
+            
+            if restart_delay and not stop:
+                logger.info(f"Waiting {restart_delay} seconds before restarting...")
+                await asyncio.sleep(restart_delay)
 
 if __name__ == "__main__":
     asyncio.run(main())
