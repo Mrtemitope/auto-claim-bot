@@ -3,14 +3,17 @@ import re
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv(override=True)
-
 BASE_DIR = Path(__file__).parent.parent.resolve()
+load_dotenv(BASE_DIR / ".env", override=True)
 
 LOGIN_URL = os.getenv("LOGIN_URL", "")
 BOT_USERNAME = os.getenv("BOT_USERNAME", "")
 BOT_PASSWORD = os.getenv("BOT_PASSWORD", "")
 TARGET_URL = os.getenv("TARGET_URL", "")
+DEEPL_API_KEY = os.getenv("DEEPL_API_KEY", "")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+XAI_API_KEY = os.getenv("XAI_API_KEY", "")
+XAI_MODEL = os.getenv("XAI_MODEL", "grok-4.3")
 
 CLAIM_BUTTON_SELECTOR = os.getenv(
     "CLAIM_BUTTON_SELECTOR",
@@ -31,8 +34,8 @@ WAIT_AFTER_CLAIM = int(os.getenv("WAIT_AFTER_CLAIM", "5"))
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "2"))
 PAGE_LOAD_TIMEOUT = int(os.getenv("PAGE_LOAD_TIMEOUT", "30000"))
 
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 USER_DATA_DIR = os.getenv("USER_DATA_DIR", str(BASE_DIR / "data" / "browser"))
 LOG_DIR = os.getenv("LOG_DIR", str(BASE_DIR / "logs"))
