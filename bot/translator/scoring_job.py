@@ -6,12 +6,16 @@ from loguru import logger
 from playwright.async_api import Page
 
 from .ai_engine import ModelRateLimit, ai_engine
+from .job_kind import job_filename
 from .qa_automation import QAAutomation
 from .scoring_automation import ScoringAutomation
+from .scoring_progress import clear, next_segment, save_next
 from .segment_processor import SegmentProcessor
 
 SCORING_BATCH_SIZE = 50
 BATCH_PAUSE_MS = 10_000
+_RATE_LIMIT_WAIT_MS = 90_000
+_RETRY_WAIT_MS = 15_000
 
 
 async def work_scoring_job(page: Page, processor, opened: dict) -> str:
@@ -22,6 +26,8 @@ async def work_scoring_job(page: Page, processor, opened: dict) -> str:
     segment, not after the first window.
     """
     label = str(opened.get("label") or opened.get("title") or "job")
+    filename = job_filename(label)
+    resume_at = next_segment(filename)
     segments = SegmentProcessor(page)
     scoring = ScoringAutomation(page)
 
@@ -29,6 +35,13 @@ async def work_scoring_job(page: Page, processor, opened: dict) -> str:
         logger.error("Could not open Scoring tab. Skipping job.")
         await processor.return_to_jobs()
         return "skipped"
+
+    if resume_at > 1:
+        logger.info(
+            f"Resuming {filename} at segment {resume_at}. "
+            "Earlier segments are already saved."
+        )
+        await _reveal_segment(segments, resume_at)
 
     processed: set[int] = set()
     scored = 0
@@ -45,7 +58,10 @@ async def work_scoring_job(page: Page, processor, opened: dict) -> str:
             await processor.return_to_jobs()
             return "skipped"
 
-        pending = [row for row in visible if int(row["seq"]) not in processed]
+        pending = [
+            row for row in visible
+            if int(row["seq"]) >= resume_at and int(row["seq"]) not in processed
+        ]
         if not pending:
             before = {int(row["seq"]) for row in visible}
             await _wait_for_next_segments(segments)
@@ -79,7 +95,33 @@ async def work_scoring_job(page: Page, processor, opened: dict) -> str:
             seq = int(row["seq"])
             source = str(row.get("source") or "")
             target = str(row.get("target") or "")
-            outcome = await _score_one(segments, scoring, seq, source, target)
+            if await segments.row_already_confirmed(seq):
+                logger.info(f"Segment {seq} is already confirmed. Moving to the next one.")
+                processed.add(seq)
+                save_next(filename, seq + 1)
+                resume_at = seq + 1
+                continue
+            attempts = 0
+            while True:
+                outcome = await _score_one(segments, scoring, seq, source, target)
+                if not outcome.get("retry"):
+                    break
+                attempts += 1
+                if attempts >= 3:
+                    save_next(filename, seq)
+                    logger.error(
+                        f"Segment {seq} still failed after 3 tries. "
+                        f"Progress saved. The next run continues at segment {seq}."
+                    )
+                    opened["segments_found"] = len(processed)
+                    await processor.return_to_jobs()
+                    return "skipped"
+                wait_ms = _RATE_LIMIT_WAIT_MS if outcome.get("rate_limited") else _RETRY_WAIT_MS
+                logger.warning(
+                    f"Segment {seq} will be retried in {wait_ms // 1000} seconds "
+                    f"(attempt {attempts + 1} of 3)."
+                )
+                await page.wait_for_timeout(wait_ms)
             if outcome.get("not_loaded"):
                 load_tries[seq] = load_tries.get(seq, 0) + 1
                 if load_tries[seq] < 3:
@@ -96,15 +138,9 @@ async def work_scoring_job(page: Page, processor, opened: dict) -> str:
                 processed.add(seq)
                 failed += 1
                 continue
-            if outcome.get("rate_limited"):
-                logger.error(
-                    f"Model rate limit at segment {seq}. "
-                    "Leaving the rest of this job unprocessed."
-                )
-                opened["segments_found"] = len(processed)
-                await processor.return_to_jobs()
-                return "skipped"
             processed.add(seq)
+            save_next(filename, seq + 1)
+            resume_at = seq + 1
             scored += outcome["scored"]
             fixed += outcome["fixed"]
             failed += outcome["failed"]
@@ -134,11 +170,32 @@ async def work_scoring_job(page: Page, processor, opened: dict) -> str:
         logger.warning("Scoring finished but Complete was not clicked.")
         return "skipped"
 
+    clear(filename)
     logger.info(
         f"Completed scoring job: {label} | segments={len(processed)} | "
         f"errors logged={scored} | targets fixed={fixed}"
     )
     return "completed"
+
+
+async def _reveal_segment(segments, target: int) -> None:
+    """Scroll until the saved segment is on screen, without rescoring earlier rows."""
+    stalls = 0
+    last_max = 0
+    while stalls < 4:
+        rows = await segments.visible_window()
+        seqs = [int(row["seq"]) for row in rows]
+        if any(seq >= target for seq in seqs):
+            logger.info(f"Segment {target} is in the current window.")
+            return
+        window_max = max(seqs) if seqs else 0
+        if window_max <= last_max:
+            stalls += 1
+        else:
+            stalls = 0
+            last_max = window_max
+        await segments.scroll_next_window()
+    logger.warning(f"Could not scroll to segment {target}. Scoring the rows that are visible.")
 
 
 async def _wait_for_next_segments(segments) -> None:
@@ -162,10 +219,11 @@ async def _score_one(segments, scoring, seq: int, source: str, target: str) -> d
     except ModelRateLimit as exc:
         logger.error(f"Scoring rate limit on segment {seq}: {exc}")
         counts["rate_limited"] = 1
+        counts["retry"] = 1
         return counts
     except Exception as exc:
         logger.error(f"Scoring failed on segment {seq}: {exc}")
-        counts["failed"] = 1
+        counts["retry"] = 1
         return counts
 
     errors = list(result.get("errors") or [])
