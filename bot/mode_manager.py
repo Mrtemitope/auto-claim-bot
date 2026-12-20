@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from turtle import mode
+
 from loguru import logger
 from . import config
 
@@ -12,7 +12,7 @@ def set_mode(mode: str) -> None:
         raise ValueError("Mode must be 'claiming' or 'processing'")
     try:
         MODE_FILE.write_text(json.dumps({f"mode": mode}), encoding="utf-8")
-        logger.info(f"Bot mpode switched to: {mode.upper()}")
+        logger.info(f"Bot mode switched to: {mode.upper()}")
     except Exception as e:
         logger.error(f"Failed to set mode: {e}")
 

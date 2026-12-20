@@ -1,20 +1,18 @@
-# Use official Playwright image with all dependencies
 FROM mcr.microsoft.com/playwright/python:v1.45.0-jammy
 
-# Set working directory
 WORKDIR /app
 
-# Copy requirements file
-COPY requirements.txt .
+ENV PYTHONUNBUFFERED=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
-# Install Python dependencies
+COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy the operator. guidelines.json lives inside this tree.
-COPY bot/ ./bot/
+COPY bot ./bot
 
-# Create directories for data and logs
-RUN mkdir -p /app/data /app/logs
+RUN mkdir -p /app/logs /app/data/browser
 
-# Command to run the bot
+# Default control API port (set CONTROL_API_TOKEN in production)
+EXPOSE 8765
+
 CMD ["python", "-m", "bot.main"]

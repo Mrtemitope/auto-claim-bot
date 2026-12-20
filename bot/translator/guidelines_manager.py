@@ -40,7 +40,12 @@ class GuidelinesManager:
                 this module. A missing file leaves lookups empty.
         """
         self._path = Path(path) if path is not None else _DEFAULT_PATH
-        self._data: dict = {"terminology": [], "grammar_rules": [], "style_rules": []}
+        self._data: dict = {
+            "terminology": [],
+            "grammar_rules": [],
+            "style_rules": [],
+            "llm_calibration": [],
+        }
         self._load()
 
     def _load(self) -> None:
@@ -76,6 +81,24 @@ class GuidelinesManager:
         if section is None:
             return []
         return [line for entry in self._entries(section) if (line := _format_entry(section, entry))]
+
+    def get_calibration_rules(self) -> list[str]:
+        """Rules from the LLM proofreader calibration course (all scoring jobs)."""
+        return [
+            line
+            for entry in self._entries("llm_calibration")
+            if (line := _format_entry("style_rules", entry))
+        ]
+
+    def get_qa_prompt_rules(self, error_type: str) -> list[str]:
+        """Error-specific rules plus global LLM calibration bullets."""
+        seen: set[str] = set()
+        lines: list[str] = []
+        for line in self.get_calibration_rules() + self.get_relevant_rules(error_type):
+            if line and line not in seen:
+                seen.add(line)
+                lines.append(line)
+        return lines
 
     def _entries(self, section: str) -> list[dict]:
         """Return dict entries for a JSON section, skipping malformed items."""

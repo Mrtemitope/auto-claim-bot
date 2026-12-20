@@ -1,6 +1,8 @@
 import asyncio
 import threading
 import sys
+from pathlib import Path
+
 from loguru import logger
 from playwright.async_api import Page
 
@@ -25,9 +27,37 @@ from .notifier import (
     notify_claiming_resumed
 )
 from . import config
+from .control_server import start_control_server
+from .mode_manager import get_mode, set_mode
+from .runtime_status import write_status
 
 WORD_LIMIT = 20000  # The threshold to switch from claiming to processing
-current_mode = "claiming"  # Default mode
+
+
+def _configure_file_logging() -> None:
+    log_path = Path(config.LOG_DIR) / "bot.log"
+    logger.add(
+        log_path,
+        rotation="10 MB",
+        retention="7 days",
+        encoding="utf-8",
+        level="INFO",
+    )
+
+
+async def _return_to_claiming_loop(page: Page) -> None:
+    """After Current Jobs is empty, resume the Job Offers claiming loop."""
+    set_mode("claiming")
+    save_claimed_words(0)
+    await notify_claiming_resumed()
+    logger.info("🔄 Queue cleared. Auto-switching to CLAIMING...")
+    try:
+        if "offers" not in page.url.lower():
+            await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+            await page.wait_for_timeout(2000)
+    except Exception as exc:
+        logger.warning(f"Could not open Job Offers after processing: {exc}")
+
 
 def mode_switcher_thread():
     """Listen for keyboard input to switch modes"""
@@ -40,10 +70,10 @@ def mode_switcher_thread():
     while True:
         try:
             user_input = input().strip().lower()
-            global current_mode
             if user_input == 'm':
-                current_mode = "processing" if current_mode == "claiming" else "claiming"
-                logger.info(f"🔄 MODE SWITCHED TO: {current_mode.upper()}")
+                new_mode = "processing" if get_mode() == "claiming" else "claiming"
+                set_mode(new_mode)
+                logger.info(f"🔄 MODE SWITCHED TO: {new_mode.upper()}")
             elif user_input == 'q':
                 logger.info("👋 Quitting bot...")
                 sys.exit(0)
@@ -184,19 +214,25 @@ async def _work_mtpe_job(
 
 async def unified_24_7_loop(page: Page) -> bool:
     """Alternate between claiming and processing jobs until interrupted."""
-    global current_mode
     logger.info("🚀 Starting 24/7 Unified Claim & Process Loop...")
     check_count = 0
+    write_status(bot_running=True, word_limit=WORD_LIMIT)
     
     while True:
         try:
-            # Read mode from global variable
-            mode = current_mode
+            mode = get_mode()
             logger.info(f"🔧 Current bot mode: {mode.upper()}")
             
             # Get actual word count from portal
             total_claimed_words = await get_actual_claimed_words_from_portal(page)
             logger.info(f"📊 Current claimed words: {total_claimed_words} / {WORD_LIMIT}")
+            write_status(
+                mode=mode,
+                claimed_words=total_claimed_words,
+                word_limit=WORD_LIMIT,
+                page_url=page.url,
+                bot_running=True,
+            )
 
             # Check if we should be in claiming mode
             should_claim = (mode == "claiming" and total_claimed_words < WORD_LIMIT)
@@ -227,6 +263,9 @@ async def unified_24_7_loop(page: Page) -> bool:
                     new_total = await get_actual_claimed_words_from_portal(page)
                     save_claimed_words(new_total)
                     logger.info(f"✅ Claimed {weighted_words} words. Total: {new_total}/{WORD_LIMIT}")
+                    if new_total >= WORD_LIMIT:
+                        set_mode("processing")
+                        logger.info("🎯 Word limit reached after claim — switching to PROCESSING.")
                     await asyncio.sleep(config.CHECK_INTERVAL)
                 else:
                     await asyncio.sleep(config.CHECK_INTERVAL)
@@ -235,25 +274,25 @@ async def unified_24_7_loop(page: Page) -> bool:
                 # --- PROCESSING PHASE ---
                 if total_claimed_words >= WORD_LIMIT:
                     logger.info(f"🎯 Word limit ({WORD_LIMIT}) reached!")
+                    await notify_word_limit_reached(total_claimed_words)
                 else:
-                    logger.info(f"🔧 Manual mode switch to PROCESSING")
-                
-                await notify_word_limit_reached(total_claimed_words)
-                
+                    logger.info("🔧 Manual mode switch to PROCESSING")
+
                 processor = JobProcessor(page)
                 if not await processor.navigate_to_jobs():
                     logger.error("Failed to navigate to Current Jobs. Reloading...")
                     await page.reload()
                     continue
-                
+
                 summary = await process_all_available_jobs(page)
-                logger.info(f"📊 Processing complete. Completed: {summary['completed']}, Skipped: {summary['skipped']}")
-                
-                # Reset after processing
-                save_claimed_words(0)
-                await notify_claiming_resumed()
-                logger.info("🔄 Queue cleared. Returning to claiming...")
+                logger.info(
+                    f"📊 Processing complete. Completed: {summary['completed']}, "
+                    f"Skipped: {summary['skipped']}"
+                )
+
+                await _return_to_claiming_loop(page)
                 check_count = 0
+                await asyncio.sleep(config.CHECK_INTERVAL)
 
         except Exception as e:
             if "closed" in str(e).lower():
@@ -265,6 +304,7 @@ async def unified_24_7_loop(page: Page) -> bool:
             await asyncio.sleep(10)
 
 async def main():
+    _configure_file_logging()
     logger.info("Starting Auto-Claim & Work Bot (24/7 Unified Mode)...")
     await notify_startup()
     stop = False
@@ -272,6 +312,9 @@ async def main():
     # Start mode switcher thread
     mode_thread = threading.Thread(target=mode_switcher_thread, daemon=True)
     mode_thread.start()
+
+    control_runner = await start_control_server()
+    write_status(bot_running=False)
 
     while not stop:
         playwright = None
@@ -286,6 +329,7 @@ async def main():
             if not await login(page):
                 logger.error("Login failed - bot cannot continue")
                 await notify_error("Login failed - retrying soon")
+                write_status(bot_running=False)
                 restart_delay = 30
                 continue
 

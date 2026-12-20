@@ -28,5 +28,3 @@ async def create_browser():
     return playwright, browser, context, page
 
 
-async def get_page(context):
-    pass

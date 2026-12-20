@@ -1,28 +1,31 @@
 version: "3.9"
 
 services:
-  claimer:
-    # Build from Dockerfile
+  bot:
     build: .
-    
-    # Container name
-    container_name: auto-claim-bot
-    
-    # Restart policy: always restart unless manually stopped
+    container_name: atms-bot
     restart: unless-stopped
-    
-    # Load secrets from .env. HEADLESS here wins, because a container has no desktop.
     env_file: .env
     environment:
       HEADLESS: "true"
       PYTHONUNBUFFERED: "1"
-    
-    # Mount volumes for persistent data
+      CONTROL_PORT: "8765"
     volumes:
-      # Browser data (cookies, sessions) - survives container restarts
       - ./data:/app/data
-      # Log files
       - ./logs:/app/logs
-    
-    # Shared memory size (prevents Chromium crashes)
     shm_size: "2gb"
+    # API 8765 is only reachable inside this Docker network (dashboard uses it).
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: control_ui/Dockerfile
+    container_name: atms-dashboard
+    restart: unless-stopped
+    environment:
+      BOT_API_URL: http://bot:8765
+      CONTROL_API_TOKEN: ${CONTROL_API_TOKEN:-}
+    ports:
+      - "8501:8501"
+    depends_on:
+      - bot

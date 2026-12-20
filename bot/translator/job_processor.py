@@ -10,7 +10,7 @@ from playwright.async_api import Page, TimeoutError as PlaywrightTimeout
 
 from .. import config
 from .job_kind import is_scoring_job, job_filename
-from .scoring_progress import unfinished_filenames
+from .scoring_progress import job_open_priority
 
 JOBS_URL = "https://portal.atms.a2z.com/jobs"
 _OPEN_NAME = re.compile(r"^\s*open\s*$", re.I)
@@ -83,22 +83,19 @@ class JobProcessor:
         visible_count = 0
         tried_new = False
         
-        unfinished = unfinished_filenames()
-        preferred: list[int] = []
-        ordinary: list[int] = []
+        open_order: list[tuple[int, str]] = []
         for index in range(btn_count):
             button = individual.nth(index)
             if not await button.is_visible():
                 continue
             row_name = job_filename(await self._row_key(button))
-            if row_name in unfinished:
-                preferred.append(index)
-            else:
-                ordinary.append(index)
-        if preferred:
-            logger.info("Opening the job that still has unscored segments first.")
+            open_order.append((index, row_name))
+        open_order.sort(key=lambda item: job_open_priority(item[1]))
+        if len(open_order) > 1:
+            first = open_order[0][1]
+            logger.info(f"Job open order: part1 first when present. Next: {first}")
 
-        for index in preferred + ordinary:
+        for index, _row_name in open_order:
             button = individual.nth(index)
             if not await button.is_visible():
                 continue

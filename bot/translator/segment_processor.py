@@ -5,6 +5,7 @@ from __future__ import annotations
 from loguru import logger
 from playwright.async_api import Page
 
+from .. import config
 from .ai_engine import ai_engine
 
 _FIND_ROWS_JS = """
@@ -45,9 +46,52 @@ _FIND_ROWS_JS = """
 }
 """
 
+_STATE_JS = """
+(target) => {
+    const row = target.closest('tr') || target.parentElement;
+    if (!row) return {locked: false, scored: false, entered: false};
+    const bits = (el) => [
+        el.className || '',
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('title') || '',
+        el.getAttribute('alt') || '',
+        el.getAttribute('data-icon') || '',
+        el.getAttribute('data-original-title') || ''
+    ].join(' ').toLowerCase();
+    const statusCells = [];
+    const cells = row.querySelectorAll('td, th');
+    if (cells.length) {
+        for (const cell of cells) {
+            if (cell.contains(target) || cell.querySelector('.twe_target, .twe_source, .te_txt')) continue;
+            statusCells.push(cell);
+        }
+    } else {
+        let node = target.nextElementSibling;
+        while (node) {
+            statusCells.push(node);
+            node = node.nextElementSibling;
+        }
+    }
+    const LOCK_RE = /(^|[^a-z])(fa-lock|icon-lock|padlock|lock-icon|glyphicon-lock|locked)([^a-z]|$)/;
+    const CHECK_RE = /(^|[^a-z])(fa-check|icon-ok|check-circle|status-ok|confirmed)([^a-z]|$)/;
+    let locked = false;
+    let entered = false;
+    for (const cell of statusCells) {
+        const nodes = [cell, ...Array.from(cell.querySelectorAll('i, svg, img, span, button, use'))];
+        for (const el of nodes) {
+            const s = bits(el);
+            if (LOCK_RE.test(s)) locked = true;
+            if (CHECK_RE.test(s) && !/unconfirm|times|xmark/.test(s)) entered = true;
+        }
+    }
+    return {locked: Boolean(locked), scored: false, entered: Boolean(entered)};
+}
+"""
+
 _WINDOW_JS = """
 () => {
     const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const stateOf = """ + _STATE_JS + """;
     const seqOf = (target, index) => {
         const row = target.closest('tr') || target.parentElement;
         if (!row) return index + 1;
@@ -77,15 +121,81 @@ _WINDOW_JS = """
             if (prev) sourceText = norm(prev.innerText);
         }
         if (sourceText || targetText) {
+            const state = stateOf(target);
             rows.push({
                 seq: seqOf(target, index),
                 domIndex: index,
                 source: sourceText,
-                target: targetText
+                target: targetText,
+                locked: state.locked,
+                scored: state.scored,
+                entered: state.entered
             });
         }
     });
     return rows;
+}
+"""
+
+_READ_ROW_AT_SEQ_JS = """
+(seq) => {
+    const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const targets = document.querySelectorAll('.twe_target');
+    for (let index = 0; index < targets.length; index += 1) {
+        const target = targets[index];
+        const row = target.closest('tr') || target.parentElement;
+        if (!row) continue;
+        const cells = row.querySelectorAll('td, th, .twe_id, .id');
+        for (const cell of cells) {
+            if (cell.querySelector('.twe_target, .twe_source, .te_txt')) continue;
+            if (norm(cell.innerText) !== String(seq)) continue;
+            const source = row.querySelector('.twe_source .te_txt');
+            const targetTxt = target.querySelector('.te_txt');
+            return {
+                source: source ? norm(source.innerText) : '',
+                target: targetTxt ? norm(targetTxt.innerText) : '',
+            };
+        }
+    }
+    return {source: '', target: ''};
+}
+"""
+
+_FOCUSED_SEQ_JS = """
+() => {
+    const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const seqFromRow = (row) => {
+        if (!row) return null;
+        const cells = row.querySelectorAll('td, th, .twe_id, .id');
+        for (const cell of cells) {
+            if (cell.querySelector('.twe_target, .twe_source, .te_txt')) continue;
+            const raw = norm(cell.innerText);
+            if (/^\\d{1,5}$/.test(raw)) return Number(raw);
+        }
+        return null;
+    };
+    const rowHints = /active|selected|current|focus|highlight/i;
+    let target = document.querySelector('.twe_target:focus-within, .twe_target:focus');
+    if (!target) {
+        target = document.querySelector('tr.active .twe_target, tr.selected .twe_target');
+    }
+    if (!target) {
+        for (const t of document.querySelectorAll('.twe_target')) {
+            const row = t.closest('tr');
+            if (row && rowHints.test(row.className || '')) {
+                target = t;
+                break;
+            }
+        }
+    }
+    if (target) {
+        const seq = seqFromRow(target.closest('tr') || target.parentElement);
+        if (seq) return seq;
+    }
+    const bodyText = document.body ? (document.body.innerText || '') : '';
+    const status = bodyText.match(/segment\\s*(\\d+)\\s*of\\s*(\\d+)/i);
+    if (status) return Number(status[1]);
+    return null;
 }
 """
 
@@ -108,6 +218,27 @@ _INDEX_FOR_SEQ_JS = """
 """
 
 _SCROLL_WINDOW_JS = """
+(stepRatio) => {
+    const target = document.querySelector('.twe_target');
+    if (!target) return false;
+    const ratio = typeof stepRatio === 'number' && stepRatio > 0 ? stepRatio : 0.32;
+    let node = target.parentElement;
+    while (node && node !== document.body) {
+        const style = getComputedStyle(node);
+        const scrolls = style.overflowY === 'auto' || style.overflowY === 'scroll';
+        if (scrolls && node.scrollHeight > node.clientHeight + 40) {
+            const before = node.scrollTop;
+            const step = Math.max(100, Math.floor(node.clientHeight * ratio));
+            node.scrollTop = Math.min(node.scrollTop + step, node.scrollHeight);
+            return node.scrollTop > before + 4;
+        }
+        node = node.parentElement;
+    }
+    return false;
+}
+"""
+
+_AT_BOTTOM_JS = """
 () => {
     const target = document.querySelector('.twe_target');
     if (!target) return false;
@@ -116,17 +247,38 @@ _SCROLL_WINDOW_JS = """
         const style = getComputedStyle(node);
         const scrolls = style.overflowY === 'auto' || style.overflowY === 'scroll';
         if (scrolls && node.scrollHeight > node.clientHeight + 40) {
-            const before = node.scrollTop;
-            const step = Math.max(200, Math.floor(node.clientHeight * 0.75));
-            node.scrollTop = Math.min(node.scrollTop + step, node.scrollHeight);
-            return node.scrollTop > before + 8;
+            return node.scrollTop + node.clientHeight >= node.scrollHeight - 8;
         }
         node = node.parentElement;
     }
-    const targets = document.querySelectorAll('.twe_target');
-    const last = targets[targets.length - 1];
-    if (last) last.scrollIntoView({block: 'end'});
+    const doc = document.documentElement || document.body;
+    if (doc && doc.scrollHeight > window.innerHeight + 40) {
+        return (window.scrollY || 0) + window.innerHeight >= doc.scrollHeight - 8;
+    }
     return true;
+}
+"""
+
+_TOTAL_SEGMENTS_JS = """
+() => {
+    const read = (text) => {
+        const ratio = /\\bSegments\\s*:\\s*([\\d,]+)\\s*\\/\\s*([\\d,]+)/i.exec(text || '');
+        if (ratio) {
+            const left = Number(ratio[1].replace(/,/g, ''));
+            const right = Number(ratio[2].replace(/,/g, ''));
+            return Math.max(left, right);
+        }
+        const single = /\\bSegments\\s*:\\s*([\\d,]+)/i.exec(text || '');
+        return single ? Number(single[1].replace(/,/g, '')) : null;
+    };
+    const candidates = document.querySelectorAll(
+        'footer, [class*="status"], [id*="status"], [class*="footer"], [id*="footer"]'
+    );
+    for (const node of candidates) {
+        const total = read(node.innerText);
+        if (total) return total;
+    }
+    return read((document.body && document.body.innerText) || '');
 }
 """
 
@@ -205,16 +357,218 @@ class SegmentProcessor:
             return []
         return rows or []
 
-    async def scroll_next_window(self) -> bool:
-        """Scroll the editor so the next block of segments can mount."""
+    async def scroll_to_top(self) -> bool:
+        """Scroll the segment grid back to the first rows (before Run QA)."""
+        js = """
+        () => {
+            const walk = (node) => {
+                if (!node || node === document.body) return null;
+                const style = window.getComputedStyle(node);
+                const scrolls = style.overflowY === 'auto' || style.overflowY === 'scroll';
+                if (scrolls && node.scrollHeight > node.clientHeight + 40) {
+                    const before = node.scrollTop;
+                    node.scrollTop = 0;
+                    return node.scrollTop < before - 8 || before === 0;
+                }
+                for (const child of node.children || []) {
+                    const found = walk(child);
+                    if (found !== null) return found;
+                }
+                return null;
+            };
+            const moved = walk(document.body);
+            window.scrollTo(0, 0);
+            return moved !== false;
+        }
+        """
         try:
-            moved = await self.page.evaluate(_SCROLL_WINDOW_JS)
+            await self.page.evaluate(js)
+            await self.page.wait_for_timeout(500)
+            return True
+        except Exception as exc:
+            logger.warning(f"Could not scroll editor to top: {exc}")
+            return False
+
+    async def scroll_next_window(self, *, gentle: bool = True) -> bool:
+        """Scroll the editor so the next block of segments can mount."""
+        ratio = 0.32 if gentle else 0.55
+        try:
+            moved = await self.page.evaluate(_SCROLL_WINDOW_JS, ratio)
         except Exception as exc:
             logger.warning(f"Editor scroll failed: {exc}")
             return False
-        await self.page.keyboard.press("PageDown")
-        await self.page.wait_for_timeout(700)
+        pause = 900 if gentle else 500
+        await self.page.wait_for_timeout(pause)
+        if not gentle:
+            await self.page.keyboard.press("PageDown")
+            await self.page.wait_for_timeout(500)
         return bool(moved)
+
+    @staticmethod
+    def window_seq_list(rows: list[dict]) -> list[int]:
+        seqs = []
+        for row in rows or []:
+            try:
+                seqs.append(int(row["seq"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return sorted(set(seqs))
+
+    @staticmethod
+    def window_has_seq_gap(seqs: list[int], max_gap: int) -> bool:
+        """True when sorted ids skip too many numbers (do not use on whole-file windows)."""
+        if len(seqs) < 2:
+            return False
+        for prev, nxt in zip(seqs, seqs[1:]):
+            if nxt - prev > max_gap:
+                return True
+        return False
+
+    @staticmethod
+    def dom_has_seq_jump(rows: list[dict], resume_at: int, max_gap: int) -> bool:
+        """True when DOM order jumps too far ahead of the segment we need next."""
+        floor = int(resume_at)
+        prev: int | None = None
+        for row in rows or []:
+            try:
+                seq = int(row["seq"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if seq < floor:
+                continue
+            if prev is None:
+                if seq > floor + max_gap:
+                    return True
+            elif seq - prev > max_gap:
+                return True
+            prev = seq
+        return False
+
+    async def wait_for_settled_window(
+        self,
+        after_seq: int,
+        *,
+        max_gap: int | None = None,
+        pause_ms: int | None = None,
+        max_rounds: int | None = None,
+    ) -> list[dict]:
+        """Pause (and at most a few gentle scrolls) until rows at ``resume_at`` look sane."""
+        gap = max_gap if max_gap is not None else config.SCORING_WINDOW_MAX_SEQ_GAP
+        pause = pause_ms if pause_ms is not None else config.SCORING_SCROLL_PAUSE_MS
+        rounds = max_rounds if max_rounds is not None else config.SCORING_SCROLL_MAX_ROUNDS
+        need = max(1, int(after_seq))
+        best_rows: list[dict] = []
+
+        for round_no in range(max(1, rounds)):
+            if round_no > 0:
+                moved = await self.scroll_next_window(gentle=True)
+                if not moved:
+                    break
+            logger.info(
+                f"Waiting for segment {need} to load ({pause // 1000}s, "
+                f"pass {round_no + 1}/{rounds})..."
+            )
+            await self.page.wait_for_timeout(pause)
+            rows = await self.visible_window()
+            if rows:
+                best_rows = rows
+            ahead = [int(r["seq"]) for r in rows if int(r.get("seq") or 0) >= need]
+            if not ahead:
+                logger.debug(f"No row at or after segment {need} in the DOM yet.")
+                continue
+            if not self.dom_has_seq_jump(rows, need, gap):
+                lo, hi = min(ahead), max(ahead)
+                logger.info(
+                    f"Rows at/after segment {need} look ready ({lo}–{hi} in view)."
+                )
+                return rows
+            first = min(ahead)
+            logger.warning(
+                f"DOM still jumps past segment {need} (next seen: {first}). "
+                f"One more gentle scroll ({round_no + 1}/{rounds})."
+            )
+
+        if best_rows:
+            logger.info(
+                f"Continuing after segment {need} with {len(best_rows)} row(s) in the DOM."
+            )
+            return best_rows
+        return []
+
+    async def is_at_bottom(self) -> bool:
+        """True when the segment grid scroll container has reached the bottom."""
+        try:
+            return bool(await self.page.evaluate(_AT_BOTTOM_JS))
+        except Exception:
+            return False
+
+    async def total_segments(self) -> int | None:
+        """Return the total segment count shown in the editor status bar, if present."""
+        try:
+            total = await self.page.evaluate(_TOTAL_SEGMENTS_JS)
+        except Exception:
+            return None
+        if isinstance(total, (int, float)) and total > 0:
+            return int(total)
+        return None
+
+    async def focused_seq_number(self) -> int | None:
+        """Segment number for the editor row ATMS focused after a QA click."""
+        try:
+            seq = await self.page.evaluate(_FOCUSED_SEQ_JS)
+        except Exception:
+            return None
+        if isinstance(seq, (int, float)) and int(seq) > 0:
+            return int(seq)
+        return None
+
+    async def read_row_texts(self, seq: int) -> dict[str, str]:
+        """Source and target for a segment number, if that row is in the DOM."""
+        try:
+            row = await self.page.evaluate(_READ_ROW_AT_SEQ_JS, int(seq))
+        except Exception:
+            return {"source": "", "target": ""}
+        if not isinstance(row, dict):
+            return {"source": "", "target": ""}
+        return {
+            "source": str(row.get("source") or ""),
+            "target": str(row.get("target") or ""),
+        }
+
+    async def scroll_to_segment(self, seq: int, *, wait_ms: int | None = None) -> bool:
+        """Scroll the virtualized grid until segment ``seq`` is mounted and readable."""
+        target = int(seq)
+        pause = wait_ms if wait_ms is not None else config.QA_SEGMENT_LOAD_MS
+        logger.info(f"Scrolling the editor to segment {target}...")
+        for attempt in range(28):
+            if await self._dom_index_for_seq(target) is not None:
+                await self.focus_number(target)
+                await self.page.wait_for_timeout(pause)
+                row = await self.read_row_texts(target)
+                if (row.get("source") or "").strip() or (row.get("target") or "").strip():
+                    logger.info(f"Segment {target} is loaded in the editor.")
+                    return True
+            rows = await self.visible_window()
+            seqs = self.window_seq_list(rows)
+            if not seqs:
+                await self.scroll_next_window(gentle=True)
+                await self.page.wait_for_timeout(1200)
+                continue
+            min_seq, max_seq = seqs[0], seqs[-1]
+            if min_seq > target:
+                logger.info(
+                    f"Editor window starts at {min_seq}; scrolling up toward segment {target}."
+                )
+                await self.scroll_to_top()
+                await self.page.wait_for_timeout(1500)
+                continue
+            if max_seq < target or await self._dom_index_for_seq(target) is None:
+                await self.scroll_next_window(gentle=True)
+                await self.page.wait_for_timeout(1200)
+                continue
+            await self.page.wait_for_timeout(pause)
+        logger.warning(f"Could not mount segment {target} in the editor after scrolling.")
+        return False
 
     async def focus_number(self, seq: int) -> bool:
         """Focus the target whose row number is ``seq``."""
@@ -254,7 +608,56 @@ class SegmentProcessor:
 
     async def row_already_confirmed(self, seq: int) -> bool:
         """True when the editor already shows this row as confirmed."""
-        return await self._row_looks_confirmed(seq)
+        state = await self.row_state(seq)
+        return bool(state.get("entered"))
+
+    async def row_state(self, seq: int) -> dict:
+        """Locked, already scored, or already entered for this row number."""
+        try:
+            state = await self.page.evaluate(
+                """(seq) => {
+                    const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+                    const stateOf = """ + _STATE_JS + """;
+                    const targets = document.querySelectorAll('.twe_target');
+                    for (const target of targets) {
+                        const row = target.closest('tr') || target.parentElement;
+                        if (!row) continue;
+                        const cells = row.querySelectorAll('td, th, .twe_id, .id');
+                        for (const cell of cells) {
+                            if (cell.querySelector('.twe_target, .twe_source, .te_txt')) continue;
+                            if (norm(cell.innerText) !== String(seq)) continue;
+                            return stateOf(target);
+                        }
+                    }
+                    return {locked: false, scored: false, entered: false};
+                }""",
+                seq,
+            )
+        except Exception:
+            return {"locked": False, "scored": False, "entered": False}
+        return state if isinstance(state, dict) else {"locked": False, "scored": False, "entered": False}
+
+    async def is_locked(self, seq: int) -> bool:
+        """True when the target cannot be edited."""
+        return bool((await self.row_state(seq)).get("locked"))
+
+    async def correct_if_editable(self, seq: int, translated_text: str, source_text: str = "") -> str:
+        """Write a correction only when the cell can change.
+
+        Returns ``filled``, ``locked``, or ``failed``. Locked cells are not
+        confirmed and are not treated as a successful edit.
+        """
+        if await self.is_locked(seq):
+            return "locked"
+        index = await self._dom_index_for_seq(seq)
+        if index is None:
+            return "failed"
+        before = await self._target_text(index + 1)
+        ok = await self.fill_segment(index + 1, translated_text, source_text)
+        after = await self._target_text(index + 1)
+        if before.strip() and _same_text(before, after) and not _same_text(after, translated_text):
+            return "locked"
+        return "filled" if ok else "failed"
 
     async def _row_looks_confirmed(self, seq: int) -> bool:
         try:

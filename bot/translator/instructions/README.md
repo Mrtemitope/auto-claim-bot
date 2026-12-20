@@ -10,6 +10,20 @@ Normal MTPE jobs never load this pack. They keep DeepL draft + portal QA + Groq 
 | --- | --- |
 | `scoring_rubric.txt` | Short system prompt: JSON shape, issue types, severity, what not to flag |
 | `strings_fmtpe_core.md` | Full Strings FMTPE Core rules pasted from training (project types, accuracy, tags, TB, RME XLIFF) |
+| `llm_proofreader_calibration.md` | **Development course on LLM proofreader calibration** — loaded for every scoring job (no extra job tag) |
+
+## Saving course knowledge
+
+1. **Narrative / modules** — paste into `llm_proofreader_calibration.md` under the section headers.
+2. **Short prompt bullets** — add objects to `guidelines.json` → `llm_calibration`, same shape as `style_rules`:
+
+```json
+{"rule": "…", "example": "…"}
+```
+
+Those bullets are included in every `score_segment` call and in QA fixes (via `GuidelinesManager.get_qa_prompt_rules`).
+
+Quiz answers for the calibration course should come from these two places once the material is filled in.
 
 ## Detection (jobs list)
 

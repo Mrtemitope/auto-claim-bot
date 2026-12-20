@@ -7,6 +7,7 @@ import re
 from loguru import logger
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeout
 
+from .. import config
 from .ai_engine import ai_engine
 from .guidelines_manager import GuidelinesManager
 from .segment_processor import SegmentProcessor
@@ -24,74 +25,52 @@ def _is_explicit_ignore(verdict: str) -> bool:
 _QA_ERRORS_JS = """
 () => {
     const text = (el) => ((el && el.innerText) || '').replace(/\\s+/g, ' ').trim();
-    
-    const sourceElements = Array.from(document.querySelectorAll('.twe_source .te_txt'));
-    const targetElements = Array.from(document.querySelectorAll('.twe_target .te_txt'));
-    
+    const segmentFromRow = (row) => {
+        for (const key of ['data-segment', 'data-segment-id', 'data-seg', 'data-seq']) {
+            const raw = row.getAttribute(key);
+            if (raw && /^\\d+$/.test(raw)) return Number.parseInt(raw, 10);
+        }
+        const segEl = row.querySelector(
+            '.seq-no[data-segment], .qa-segment-no, .segment-no, td.segment, .twe-segment'
+        );
+        if (segEl) {
+            const fromAttr = segEl.getAttribute('data-segment') || segEl.getAttribute('data-seq');
+            if (fromAttr && /^\\d+$/.test(fromAttr)) return Number.parseInt(fromAttr, 10);
+            const n = Number.parseInt(text(segEl), 10);
+            if (Number.isFinite(n)) return n;
+        }
+        return null;
+    };
     const errors = [];
     const qaRows = document.querySelectorAll('#qa-results-table tr.qa-row');
-    
     qaRows.forEach((row, rowIndex) => {
         if (row.dataset.ignored === '1') return;
         const cls = String(row.className || '').toLowerCase();
         if (cls.includes('ignored')) return;
-        
         const cells = Array.from(row.querySelectorAll('td'));
         if (cells.length < 3) return;
-        
-        const seqText = text(row.querySelector('.seq-no')) || text(cells[0]);
-        const seq = Number.parseInt(seqText, 10);
         const type = text(cells[1]);
         const message = text(cells[2]);
-        
         if (!type && !message) return;
-        
-        const segmentIndex = Number.isFinite(seq) ? seq - 1 : rowIndex;
-        
-        let sourceText = '';
-        let targetText = '';
-        const wanted = Number.isFinite(seq) ? seq : rowIndex + 1;
-        const targets = document.querySelectorAll('.twe_target');
-        for (let index = 0; index < targets.length; index += 1) {
-            const target = targets[index];
-            const row = target.closest('tr') || target.parentElement;
-            if (!row) continue;
-            let rowSeq = index + 1;
-            for (const cell of row.querySelectorAll('td, th')) {
-                if (cell.querySelector('.twe_target, .twe_source, .te_txt')) continue;
-                const raw = text(cell);
-                if (/^\\d{1,5}$/.test(raw)) {
-                    rowSeq = Number(raw);
-                    break;
-                }
-            }
-            if (rowSeq !== wanted) continue;
-            const source = row.querySelector('.twe_source .te_txt');
-            const current = target.querySelector('.te_txt');
-            sourceText = text(source);
-            targetText = text(current);
-            break;
-        }
-        if (!sourceText && segmentIndex >= 0 && segmentIndex < sourceElements.length) {
-            sourceText = text(sourceElements[segmentIndex]);
-        }
-        if (!targetText && segmentIndex >= 0 && segmentIndex < targetElements.length) {
-            targetText = text(targetElements[segmentIndex]);
-        }
-        
+        const listed = text(cells[0]);
+        const parsedSeg = segmentFromRow(row);
         errors.push({
             index: rowIndex,
-            segment: Number.isFinite(seq) ? seq : rowIndex + 1,
+            qa_row: rowIndex + 1,
+            listed_no: listed,
+            segment: parsedSeg,
             type: type,
             message: message,
-            source: sourceText,
-            target: targetText
+            source: '',
+            target: '',
         });
     });
-    
-    return errors.slice(0, 50);
+    return errors;
 }
 """
+
+
+_QA_TAB = re.compile(r"^\s*qa\s*$", re.I)
 
 
 class QAAutomation:
@@ -99,6 +78,23 @@ class QAAutomation:
         self.page = page
         self.guidelines_manager = GuidelinesManager()
         self.segments = SegmentProcessor(page)
+
+    async def open_qa_tab(self) -> bool:
+        """Open the bottom QA tab so Run QA is visible (not Scoring or CAT)."""
+        try:
+            tab = self.page.get_by_role("tab", name=_QA_TAB)
+            if await tab.count() == 0:
+                tab = self.page.get_by_text(_QA_TAB)
+            if await tab.count() == 0:
+                logger.warning("QA tab button was not found.")
+                return False
+            await tab.first.click(timeout=5000)
+            await self.page.wait_for_timeout(1200)
+            logger.info("QA tab is open.")
+            return True
+        except Exception as exc:
+            logger.warning(f"Could not open QA tab: {exc}")
+            return False
 
     def _flagged_term(self, message: str) -> str:
         """Pull the Japanese term out of 'missing = X (Y)' style messages."""
@@ -109,6 +105,9 @@ class QAAutomation:
         """True when the flagged term is not actually present in the source."""
         message = str(error.get("message") or "")
         source = str(error.get("source") or "")
+        
+        if not source.strip():
+            return False
         
         if "missing number" in message.lower():
             return False  # number checks go to the model
@@ -135,8 +134,9 @@ class QAAutomation:
 
             logger.info("⏳ Waiting for QA rows...")
             await self._wait_for_qa_rows()
+            await self.click_see_more_qa_errors()
             errors = await self.get_qa_errors()
-            
+
             if not errors:
                 if await self._panel_still_has_errors():
                     logger.warning("QA table parser saw no rows, but the panel still lists errors.")
@@ -147,7 +147,8 @@ class QAAutomation:
             logger.warning(f"⚠️ Found {len(errors)} QA errors")
             for err in errors:
                 logger.info(
-                    f"   QA segment {err.get('segment')} [{err.get('type')}]: {err.get('message')}"
+                    f"   QA row {err.get('qa_row')} (listed #{err.get('listed_no')}) "
+                    f"[{err.get('type')}]: {err.get('message')}"
                 )
 
             ignored_count = 0
@@ -155,34 +156,60 @@ class QAAutomation:
             failed_count = 0
 
             for error in errors:
-                segment_num = int(error.get("segment") or 0)
-                source_text = str(error.get("source") or "")
-                target_text = str(error.get("target") or "")
+                qa_row_index = int(error.get("index", -1))
                 error_message = str(error.get("message") or "")
                 error_type = str(error.get("type") or "")
+                segment_num, source_text, target_text = await self._load_segment_for_qa_row(
+                    error,
+                )
 
-                logger.info(f"\n📋 Processing segment {segment_num}...")
+                logger.info(f"\n📋 Processing QA row {error.get('qa_row')} → editor segment {segment_num}...")
                 logger.info(f"   Type: {error_type} | Error: {error_message}")
                 logger.info(f"   Source: {source_text[:100]}...")
                 logger.info(f"   Current Target: {target_text[:100]}...")
 
+                if not source_text.strip() and not target_text.strip():
+                    logger.warning(
+                        f"   Could not load text for QA row {error.get('qa_row')} "
+                        f"(segment {segment_num}). Skipping."
+                    )
+                    failed_count += 1
+                    continue
+
+                error = {
+                    **error,
+                    "segment": segment_num,
+                    "source": source_text,
+                    "target": target_text,
+                }
+
                 # 1) Deterministic false-positive filter (no API call).
                 if self._is_false_positive(error):
                     logger.info(f"   🛡️ Flagged term not in source -> auto-IGNORE (false positive)")
-                    if await self.ignore_error(segment_num, error_message):
+                    if await self.ignore_error(
+                        segment_num,
+                        error_message,
+                        qa_row_index=qa_row_index,
+                    ):
                         ignored_count += 1
                     else:
                         failed_count += 1
                     continue
 
                 # 2) Otherwise ask the model.
-                logger.info(f"   🤖 Sending to Groq AI...")
+                logger.info("   Sending QA row to the scoring model...")
                 verdict = await self._ask_model(error)
-                logger.info(f"   🤖 AI Response: {verdict[:200] if verdict else 'EMPTY'}...")
+                logger.info(f"   Model response: {verdict[:200] if verdict else 'EMPTY'}...")
 
                 if _is_explicit_ignore(verdict):
-                    logger.info(f"   ✅ AI says IGNORE - clicking i for segment {segment_num}")
-                    if await self.ignore_error(segment_num, error_message):
+                    logger.info(
+                        f"   ✅ AI says IGNORE - clicking i for QA row {error.get('qa_row')}"
+                    )
+                    if await self.ignore_error(
+                        segment_num,
+                        error_message,
+                        qa_row_index=qa_row_index,
+                    ):
                         ignored_count += 1
                     else:
                         failed_count += 1
@@ -197,8 +224,14 @@ class QAAutomation:
 
                 corrected_text = verdict.strip()
                 if corrected_text == target_text.strip():
-                    logger.info(f"   ℹ️ AI returned same text - clicking i for segment {segment_num}")
-                    if await self.ignore_error(segment_num, error_message):
+                    logger.info(
+                        f"   ℹ️ AI returned same text - clicking i for QA row {error.get('qa_row')}"
+                    )
+                    if await self.ignore_error(
+                        segment_num,
+                        error_message,
+                        qa_row_index=qa_row_index,
+                    ):
                         ignored_count += 1
                     else:
                         failed_count += 1
@@ -207,7 +240,7 @@ class QAAutomation:
                 logger.info(f"   ✏️ AI provided correction - filling segment {segment_num}")
                 logger.info(f"   New Target: {corrected_text[:100]}...")
                 
-                filled = await self.segments.fill_segment(
+                filled = await self.segments.fill_number(
                     segment_num,
                     corrected_text,
                     source_text,
@@ -217,11 +250,10 @@ class QAAutomation:
                     logger.info(f"   ✅ Successfully filled correction for segment {segment_num}")
                     fixed_count += 1
                 else:
-                    logger.error(f"   ❌ Failed to fill correction for segment {segment_num}")
-                    if await self.ignore_error(segment_num, error_message):
-                        ignored_count += 1
-                    else:
-                        failed_count += 1
+                    logger.error(
+                        f"   ❌ Failed to fill correction for segment {segment_num} — leaving the QA row"
+                    )
+                    failed_count += 1
 
             logger.info(f"\n📊 QA Round Summary: {fixed_count} fixed, {ignored_count} ignored, {failed_count} failed")
 
@@ -361,22 +393,23 @@ class QAAutomation:
     async def _ask_model(self, error: dict) -> str:
         """Send one QA row to Groq. The reply is IGNORE or a corrected line."""
         error_type = str(error.get("type") or "")
-        guidelines = self.guidelines_manager.get_relevant_rules(error_type)
+        guidelines = self.guidelines_manager.get_qa_prompt_rules(error_type)
         source = str(error.get("source") or "")
         target = str(error.get("target") or "")
         message = str(error.get("message") or "")
         
-        logger.info(f"   📤 Sending to Groq: type={error_type}, guidelines={len(guidelines)}")
+        logger.info(f"   Sending to model: type={error_type}, guidelines={len(guidelines)}")
         
         verdict = await ai_engine.fix_qa_error(source, target, message, guidelines)
         
-        logger.info(f"   📥 Groq response length: {len(verdict) if verdict else 0} chars")
+        logger.info(f"   Model response length: {len(verdict) if verdict else 0} chars")
         
         return verdict
 
     async def click_run_qa(self) -> bool:
         """Open the QA panel if needed, then click Run QA."""
         try:
+            await self.open_qa_tab()
             # Step 1: Activate the QA panel using JavaScript
             js_click_qa = """
             () => {
@@ -443,6 +476,102 @@ class QAAutomation:
         except Exception as exc:
             logger.warning(f"Could not click 'Hide ignored': {exc}")
 
+    async def _click_qa_row_to_navigate(self, row_index: int) -> bool:
+        """Click a QA error row so ATMS scrolls/focuses the matching editor segment."""
+        rows = self.page.locator("#qa-results-table tr.qa-row")
+        if row_index < 0 or row_index >= await rows.count():
+            return False
+        row = rows.nth(row_index)
+        try:
+            if not await row.is_visible():
+                await row.scroll_into_view_if_needed()
+            cells = row.locator("td")
+            ncol = await cells.count()
+            click_cell = None
+            if ncol >= 3:
+                click_cell = cells.nth(1)
+            elif ncol >= 2:
+                click_cell = cells.nth(0)
+            if click_cell is None:
+                return False
+            await click_cell.click(force=True, timeout=5000)
+            await self.page.wait_for_timeout(max(400, config.QA_SEGMENT_LOAD_MS // 4))
+            return True
+        except Exception as exc:
+            logger.warning(f"Could not click QA row index {row_index}: {exc}")
+            return False
+
+    async def _plausible_segment(self, candidate: int) -> bool:
+        if candidate < 1:
+            return False
+        total = await self.segments.total_segments()
+        if total and candidate > total:
+            return False
+        return True
+
+    async def _load_segment_for_qa_row(self, error: dict) -> tuple[int, str, str]:
+        """Activate the QA row, read the real segment number, then load source/target."""
+        qa_row_index = int(error.get("index", -1))
+        await self.open_qa_tab()
+        if qa_row_index >= 0:
+            await self._click_qa_row_to_navigate(qa_row_index)
+            await self.page.wait_for_timeout(max(300, config.QA_SEGMENT_LOAD_MS // 2))
+
+        segment_num = await self.segments.focused_seq_number()
+        if segment_num is None:
+            parsed = error.get("segment")
+            if isinstance(parsed, int) and await self._plausible_segment(parsed):
+                segment_num = parsed
+            else:
+                listed = str(error.get("listed_no") or "").strip()
+                if listed.isdigit() and await self._plausible_segment(int(listed)):
+                    segment_num = int(listed)
+
+        if segment_num is None:
+            return 0, "", ""
+
+        row = await self.segments.read_row_texts(segment_num)
+        if not (row.get("source") or "").strip() and not (row.get("target") or "").strip():
+            await self.segments.scroll_to_segment(segment_num, wait_ms=config.QA_SEGMENT_LOAD_MS)
+            await self._click_qa_row_to_navigate(qa_row_index)
+            await self.page.wait_for_timeout(max(300, config.QA_SEGMENT_LOAD_MS // 2))
+            refocus = await self.segments.focused_seq_number()
+            if refocus:
+                segment_num = refocus
+            row = await self.segments.read_row_texts(segment_num)
+
+        if (row.get("source") or "").strip() or (row.get("target") or "").strip():
+            await self.segments.focus_number(segment_num)
+        await self.open_qa_tab()
+        return (
+            segment_num,
+            str(row.get("source") or ""),
+            str(row.get("target") or ""),
+        )
+
+    async def click_see_more_qa_errors(self) -> bool:
+        """Expand the QA results table when only the first page is shown."""
+        clicked_any = False
+        for _ in range(20):
+            see_more = self.page.get_by_role(
+                "button", name=re.compile(r"see\s+more", re.I)
+            )
+            if await see_more.count() == 0:
+                see_more = self.page.locator(
+                    "#qa-results-table a, #qa-results a, .qa-results a"
+                ).filter(has_text=re.compile(r"see\s+more", re.I))
+            if await see_more.count() == 0:
+                break
+            btn = see_more.first
+            if not await btn.is_visible():
+                break
+            logger.info("Clicking See more in the QA results table...")
+            await btn.scroll_into_view_if_needed()
+            await btn.click(force=True, timeout=5000)
+            await self.page.wait_for_timeout(2000)
+            clicked_any = True
+        return clicked_any
+
     async def get_qa_errors(self) -> list[dict]:
         """Read QA rows from the panel. Ordinary editor rows are ignored."""
         try:
@@ -452,13 +581,24 @@ class QAAutomation:
             logger.error(f"Failed to get QA errors: {exc}")
             return []
 
-    async def ignore_error(self, segment: int, message: str) -> bool:
-        """Click the i column on the QA row for this segment. Returns True if successful."""
+    async def ignore_error(
+        self,
+        segment: int,
+        message: str,
+        *,
+        qa_row_index: int | None = None,
+    ) -> bool:
+        """Click the i column on the QA row. Prefer ``qa_row_index`` when set."""
         try:
             rows = self.page.locator("#qa-results-table tr.qa-row")
             count = await rows.count()
             
-            for index in range(count):
+            indices = (
+                [qa_row_index]
+                if qa_row_index is not None and 0 <= qa_row_index < count
+                else range(count)
+            )
+            for index in indices:
                 row = rows.nth(index)
                 
                 first_cell = row.locator("td").first
@@ -469,16 +609,22 @@ class QAAutomation:
                 if await info_cell.count():
                     info_text = " ".join((await info_cell.inner_text()).split())
                 
-                if seq_text != str(segment):
+                if qa_row_index is None and seq_text != str(segment):
                     continue
                 
                 if message and info_text != " ".join(message.split()):
                     continue
                 
-                logger.info(f"   🎯 Found matching row {index + 1} for segment {segment}")
+                logger.info(
+                    f"   🎯 Found matching QA table row {index + 1} "
+                    f"(editor segment {segment})"
+                )
                 return await self._click_i_column(row, index + 1)
             
-            logger.warning(f"   ⚠️ Could not find the i column for segment {segment}")
+            logger.warning(
+                f"   ⚠️ Could not find the i column for QA row "
+                f"{(qa_row_index or 0) + 1} / segment {segment}"
+            )
             return False
         except Exception as exc:
             logger.error(f"Failed to ignore segment {segment}: {exc}")

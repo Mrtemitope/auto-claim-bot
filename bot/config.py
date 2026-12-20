@@ -42,3 +42,9 @@ LOG_DIR = os.getenv("LOG_DIR", str(BASE_DIR / "logs"))
 
 Path(USER_DATA_DIR).mkdir(parents=True, exist_ok=True)
 Path(LOG_DIR).mkdir(parents=True, exist_ok=True)
+
+# Scoring editor scroll: wait for virtualized rows to mount (milliseconds).
+SCORING_SCROLL_PAUSE_MS = int(os.getenv("SCORING_SCROLL_PAUSE_MS", "8000"))
+SCORING_WINDOW_MAX_SEQ_GAP = int(os.getenv("SCORING_WINDOW_MAX_SEQ_GAP", "25"))
+SCORING_SCROLL_MAX_ROUNDS = int(os.getenv("SCORING_SCROLL_MAX_ROUNDS", "3"))
+QA_SEGMENT_LOAD_MS = int(os.getenv("QA_SEGMENT_LOAD_MS", "8000"))

@@ -67,5 +67,26 @@
     {"rule": "XML/HTML entities (&, <, >) must be preserved exactly; do not decode to & < >.", "example": "& → &（不改为 &）"},
     {"rule": "Do not leave Japanese kana in the zh-CN target; katakana brand names must be romanized or kept per TB.", "example": "【ハヤシ】→【Hayashi】"},
     {"rule": "Catalog IDs (ASIN, SKU, FNSKU, ISBN) stay in uppercase Latin script; do not translate or pluralize.", "example": "ASIN → ASIN（不添加 s）"}
+    ],
+    "llm_calibration": [
+    {"rule": "Score for LLM fine-tuning: consistent categories and severity matter; inconsistent scoring wastes the feedback pipeline. Categorise by reader impact (effect), not engine cause (e.g. omission of 'not' → Mistranslation, not Omission).", "example": "勿干洗 → 可干洗：Mistranslation（含义反了），不是因为“漏译”就选 Omission"},
+    {"rule": "Category #1: judge errors only by impact on usability for the text's original purpose.", "example": "促销文案误导购买决策 → 按读者后果选准确度类，而非按 MT 做了什么"},
+    {"rule": "First categorisation question: Is the meaning in the target different from the source? If yes, do not use Unidiomatic style.", "example": "源文“取消”译成“确认”→ Mistranslation；源意正确但拗口 → Unidiomatic style（若项目有该类）"},
+    {"rule": "Mistranslation = wrong or misleading meaning. Unidiomatic style = correct meaning, unnatural feel. Key test: wrong idea vs right idea awkwardly phrased.", "example": "语义对但像机翻腔 → Unidiomatic style；勿将此类默认标为 Mistranslation"},
+    {"rule": "For spelling vs punctuation vs whitespace vs organization style: check Style Guide first; explicit SG rule → Organization style. Word-level spelling/caps → Spelling. Punctuation marks → Punctuation. Space/line-break issues → Whitespace.", "example": "德文数值首字母大写若 SG 规定 → Organization style；漏了词间空格 → Whitespace"},
+    {"rule": "Inconsistent with termbase only when a Primary TB entry was shown for the segment AND the target ignored that entry. No TB shown → never Inconsistent with termbase; use another issue type.", "example": "段落无 TB 高亮却标 TB 不一致 → 错误分类；有 TB 且未采用主条目 → Inconsistent with termbase"},
+    {"rule": "Severity core question: Can the reader figure out the correct meaning despite the error? No → raise severity (often Major+). Yes and only cosmetic → often Minor or None. Severity is reader impact, not personal taste.", "example": "类别一致但严重度分歧时，用读者能否还原原意来对齐"},
+    {"rule": "Meaning-changing terminology or function words (not typos) are not Minor: if the reader gets the wrong idea, use Major (e.g. wearing indicator → gripping indicator).", "example": "刹车片磨损指示器 → 抓紧指示器：Major（功能含义错了），不是 Minor"},
+    {"rule": "Formatting-only issues that do not change meaning (e.g. missing space before French colon) are typically Minor.", "example": "Longueur: → Longueur :：Minor"},
+    {"rule": "Critical (Part 2): 'Could this harm user or Amazon?' — consider DIRECTION. False safety on dangerous product (allergenic called anti-allergic) → Critical. Extra allergy warning when source says anti-allergic → NOT Critical (caution, no harm). Wrong GB spec 46→64 → NOT Critical (disappointing, not harm); open-flame inversion → Critical.", "example": "源抗过敏→译文可能过敏：非 Critical；源勿明火→可用明火：Critical"},
+    {"rule": "When torn Minor vs Major: 'Noticeable effect on end user?' If possibly yes → Major. Do not default to Minor — underscoring deprioritises real issues in the pipeline.", "example": "漏写 7MP 前置摄像头：Major；depth 2m 译错：Major"},
+    {"rule": "Spelling that does not change meaning (breatheable, recieve) → Minor. Wrong measurement/spec expectation without Critical harm → Major.", "example": "breatheable：Minor；2 meters→2 centimetres：Major"},
+    {"rule": "Auto-propagation NONE: click blue arrow off, set same severity as original, add Repeated error in comment.", "example": "复制段带蓝箭头且 None → 改为 Major 并写 Repeated error"},
+    {"rule": "Part 2 severity toolkit: (1) Could this cause harm? → Critical. (2) End user experience impacted? → yes Major, no Minor. Preferential/same-fact rephrase (premium synonym, g vs grams) → no score.", "example": "later→earlier：Major；药装勿>60°C→要暴露：Critical；250 g→250 grams：不记分"},
+    {"rule": "Reversed garment care without injury tier (Part 1 assessment): serious but Critical reserved for harm/legal/financial — e.g. Do not bleach → Bleach is Major.", "example": "不可漂白→请漂白：Major"},
+    {"rule": "Major vs Minor: Can the reader figure out correct meaning despite the error? Major when reader is confused or meaning not recoverable; Minor when meaning clear (format/spacing).", "example": "wearing→gripping indicator：Major；法文冒号前缺空格：Minor"},
+    {"rule": "LLM validation: use Minor/Major/Critical only. Fix any None severity in Job view or None filter; consider disabling ATMS auto-propagation.", "example": "Mistranslation + None → 改为真实严重度"},
+    {"rule": "Every scored error needs category, severity, and teacher-mode comment (what/why/how). Missing fields cause rework and zero pipeline value.", "example": "仅改译文不填 comment → 不合格"},
+    {"rule": "Repeated error: same specific mistake from 2nd segment onward — same severity as first, full comment PLUS exact phrase 'Repeated error' (two words). Score every occurrence; first instance has no repeated label.", "example": "seg5 已记 recieve；seg18/31：Spelling Minor + 说明 + Repeated error"}
     ]
     }

@@ -16,6 +16,40 @@ class ModelRateLimit(Exception):
 
 _RUBRIC_PATH = Path(__file__).resolve().parent / "instructions" / "scoring_rubric.txt"
 _CORE_GUIDE_PATH = Path(__file__).resolve().parent / "instructions" / "strings_fmtpe_core.md"
+_CALIBRATION_PATH = (
+    Path(__file__).resolve().parent / "instructions" / "llm_proofreader_calibration.md"
+)
+_CALIBRATION_GUIDE_PATH = Path(__file__).resolve().parent / "guidelines.json"
+
+
+def _instruction_excerpt(path: Path, max_chars: int) -> str:
+    if not path.exists():
+        return ""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return ""
+    return text[:max_chars]
+
+
+def _calibration_rules_from_json() -> str:
+    """Structured bullets from guidelines.json → llm_calibration."""
+    try:
+        payload = json.loads(_CALIBRATION_GUIDE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    raw = payload.get("llm_calibration") if isinstance(payload, dict) else None
+    if not isinstance(raw, list) or not raw:
+        return ""
+    lines: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        rule = str(entry.get("rule") or "").strip()
+        if not rule:
+            continue
+        example = str(entry.get("example") or "").strip()
+        lines.append(f"{rule} Example: {example}" if example else rule)
+    return "\n".join(lines)[:2500]
 _ISSUE_TYPES = {
     "Addition",
     "Mistranslation",
@@ -246,13 +280,21 @@ Your response:"""
             return empty
 
         rubric = _RUBRIC_PATH.read_text(encoding="utf-8") if _RUBRIC_PATH.exists() else ""
-        guide = ""
-        if _CORE_GUIDE_PATH.exists():
-            guide = _CORE_GUIDE_PATH.read_text(encoding="utf-8")[:6000]
+        guide = _instruction_excerpt(_CORE_GUIDE_PATH, 6000)
+        calibration = _instruction_excerpt(_CALIBRATION_PATH, 4000)
+        calibration_json = _calibration_rules_from_json()
         note = context_note.strip() or "No context note."
+        calibration_block = calibration
+        if calibration_json:
+            calibration_block = (
+                f"{calibration}\n\nStructured calibration rules:\n{calibration_json}"
+                if calibration
+                else f"Structured calibration rules:\n{calibration_json}"
+            )
         prompt = (
             f"{rubric}\n\n"
             f"Extra Strings FMTPE rules (excerpt):\n{guide}\n\n"
+            f"LLM proofreader calibration (general scoring training):\n{calibration_block}\n\n"
             f"Context note:\n{note[:1500]}\n\n"
             f"Japanese source:\n{source_text}\n\n"
             f"Current Chinese target:\n{target_text}\n"
