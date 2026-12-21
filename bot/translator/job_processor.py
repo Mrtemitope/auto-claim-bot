@@ -11,8 +11,8 @@ from playwright.async_api import Page, TimeoutError as PlaywrightTimeout
 from .. import config
 from ..atms_urls import is_auth_url, is_editor_url
 from ..claimer import submit_login_on_page
+from .editor_kind import detect_editor_kind
 from .job_kind import is_scoring_job, job_filename
-from .scoring_progress import job_open_priority
 
 JOBS_URL = "https://portal.atms.a2z.com/jobs"
 _OPEN_NAME = re.compile(r"^\s*open\s*$", re.I)
@@ -86,10 +86,7 @@ class JobProcessor:
                 continue
             row_name = job_filename(await self._row_key(button))
             open_order.append((index, row_name))
-        open_order.sort(key=lambda item: job_open_priority(item[1]))
-        if len(open_order) > 1:
-            first = open_order[0][1]
-            logger.info(f"Job open order: part1 first when present. Next: {first}")
+        open_order.sort(key=lambda item: item[0])
 
         for index, _row_name in open_order:
             button = individual.nth(index)
@@ -113,36 +110,50 @@ class JobProcessor:
             
             click_success = False
             opened_new_tab = False
-            
-            # STRATEGY 1: Click Open (portal SSO + popup is more reliable than bare TWE URLs)
-            try:
-                async with self.page.expect_popup(timeout=8000) as popup_info:
-                    await button.click(force=True, timeout=5000)
+            work_page = await self._editor_work_page(original_page)
 
-                new_page = await popup_info.value
-                logger.info("Caught new tab opening! Switching to it...")
-                self.page = new_page
-                opened_new_tab = True
-                await self.page.bring_to_front()
-                click_success = True
-            except PlaywrightTimeout:
-                logger.warning("No new tab opened. Trying direct href / JS click...")
-
-            if not click_success and href and "twe" in href.lower():
-                logger.info(f"🔗 Navigating to TWE href: {href}")
+            if href and "twe" in href.lower():
+                logger.info(f"Opening job in same browser tab: {href.split('?')[0]}...")
                 try:
-                    await self.page.goto(href, wait_until="domcontentloaded", timeout=30000)
+                    await work_page.goto(href, wait_until="domcontentloaded", timeout=45000)
+                    self.page = work_page
                     click_success = True
                 except Exception as exc:
-                    logger.warning(f"Direct navigation failed: {exc}")
+                    logger.warning(f"TWE navigation failed: {exc}")
 
             if not click_success:
                 try:
-                    await button.evaluate("el => { el.click(); }")
+                    await button.evaluate(
+                        """el => {
+                            const a = el.closest('a') || el;
+                            a.removeAttribute('target');
+                            a.removeAttribute('rel');
+                        }"""
+                    )
+                    async with original_page.expect_navigation(
+                        timeout=20000, wait_until="domcontentloaded"
+                    ):
+                        await button.click(force=True, timeout=5000)
+                    self.page = original_page
+                    work_page = original_page
                     click_success = True
-                    logger.info("JS evaluation click succeeded.")
-                except Exception as exc:
-                    logger.warning(f"JS click failed: {exc}")
+                except PlaywrightTimeout:
+                    logger.warning("Same-tab Open navigation timed out.")
+
+            if not click_success:
+                try:
+                    async with original_page.expect_popup(timeout=6000) as popup_info:
+                        await button.click(force=True, timeout=5000)
+                    new_page = await popup_info.value
+                    logger.info("Popup opened; reusing one editor tab.")
+                    self.page = new_page
+                    work_page = new_page
+                    opened_new_tab = True
+                    await self.page.bring_to_front()
+                    click_success = True
+                    await self._prune_extra_editor_tabs(original_page, keep=self.page)
+                except PlaywrightTimeout:
+                    logger.warning("Open click did not navigate.")
 
             if not click_success:
                 continue
@@ -164,7 +175,9 @@ class JobProcessor:
 
             if await self._wait_for_editor():
                 title = await self.page.title()
-                kind = "scoring" if is_scoring_job(key) else "mtpe"
+                kind = await detect_editor_kind(self.page)
+                if kind == "unknown":
+                    kind = "scoring" if is_scoring_job(key) else "mtpe"
                 logger.info(f"Web Editor successfully loaded: {title} | kind={kind}")
                 return {
                     "key": key,
@@ -175,12 +188,14 @@ class JobProcessor:
                 }
             else:
                 logger.warning(f"Web Editor elements did not load for {key}.")
-                
-                # Cleanup on failure
-                if opened_new_tab and not self.page.is_closed():
+                attempted.discard(key)
+                if job_id:
+                    attempted.discard(job_id)
+
+                if opened_new_tab and self.page != original_page and not self.page.is_closed():
                     await self.page.close()
                 self.page = original_page
-                
+                await self._prune_extra_editor_tabs(original_page)
                 await self._goto_jobs()
                 continue
 
@@ -228,7 +243,9 @@ class JobProcessor:
 
         if ready and await self._wait_for_editor():
             title = await self.page.title()
-            kind = "scoring" if is_scoring_job(key) else "mtpe"
+            kind = await detect_editor_kind(self.page)
+            if kind == "unknown":
+                kind = "scoring" if is_scoring_job(key) else "mtpe"
             logger.info(f"Web Editor successfully loaded via Open All: {title} | kind={kind}")
             return {
                 "key": key,
@@ -244,7 +261,10 @@ class JobProcessor:
 
     async def return_to_jobs(self) -> None:
         """Leave the editor without completing the job."""
+        jobs = self._jobs_list_page()
         await self._goto_jobs()
+        self.page = jobs
+        await self._prune_extra_editor_tabs(jobs)
         logger.info("Returned to Jobs list without completing.")
 
     async def complete_current_job_and_return(self, job_key: str = "") -> bool:
@@ -257,7 +277,10 @@ class JobProcessor:
             await self.page.wait_for_timeout(1000)
             
         await self._goto_jobs()
-        
+        jobs = self._jobs_list_page()
+        self.page = jobs
+        await self._prune_extra_editor_tabs(jobs)
+
         if editor_clicked or not job_key:
             return editor_clicked
             
@@ -442,14 +465,28 @@ class JobProcessor:
             
             for selector in editor_signals:
                 try:
-                    await self.page.locator(selector).first.wait_for(state="visible", timeout=3000)
+                    await self.page.locator(selector).first.wait_for(
+                        state="visible", timeout=8000
+                    )
                     logger.info(f"Found editor signal: {selector}")
                     break
                 except PlaywrightTimeout:
                     continue
             else:
-                logger.warning("No editor signals found.")
-                return False
+                try:
+                    await self.page.get_by_role("button", name=re.compile(r"run\s*qa", re.I)).first.wait_for(
+                        state="visible", timeout=5000
+                    )
+                    logger.info("Found editor signal: Run QA panel.")
+                except PlaywrightTimeout:
+                    try:
+                        await self.page.get_by_text(re.compile(r"add\s*error", re.I)).first.wait_for(
+                            state="visible", timeout=5000
+                        )
+                        logger.info("Found editor signal: Scoring Add Error panel.")
+                    except PlaywrightTimeout:
+                        logger.warning("No editor signals found.")
+                        return False
             
             logger.info("Web Editor elements detected and ready.")
             await self.page.wait_for_timeout(2000) # Brief pause for React hydration
@@ -464,6 +501,37 @@ class JobProcessor:
             except Exception as e:
                 logger.warning(f"Could not save debug screenshot: {e}")
             return False
+
+    def _jobs_list_page(self) -> Page:
+        for candidate in self.page.context.pages:
+            url = (candidate.url or "").lower()
+            if "portal.atms" in url and "twe.atms" not in url:
+                return candidate
+        return self.page
+
+    async def _editor_work_page(self, jobs_page: Page) -> Page:
+        """Reuse a single TWE tab when possible instead of opening many popups."""
+        for candidate in jobs_page.context.pages:
+            if "twe.atms" in (candidate.url or "").lower():
+                return candidate
+        return jobs_page
+
+    async def _prune_extra_editor_tabs(self, jobs_page: Page, *, keep: Page | None = None) -> None:
+        survivor = keep
+        for candidate in list(jobs_page.context.pages):
+            if candidate == jobs_page:
+                continue
+            if "twe.atms" not in (candidate.url or "").lower():
+                continue
+            if survivor is None:
+                survivor = candidate
+                continue
+            if candidate == survivor:
+                continue
+            try:
+                await candidate.close()
+            except Exception:
+                pass
 
     async def _row_key(self, button) -> str:
         try:

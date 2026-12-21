@@ -40,39 +40,61 @@ def save_claimed_words(total_words: int) -> None:
     except Exception as e:
         logger.error(f"Failed to save word count: {e}")
 
+async def ensure_job_offers_page(page: Page) -> None:
+    """Weighted-word counter only appears on Job Offers, not Current Jobs or TWE."""
+    url = (page.url or "").lower()
+    if config.TARGET_URL and "offers" not in url:
+        try:
+            body = (await page.locator("body").text_content()) or ""
+        except Exception:
+            body = ""
+        if "weighted" not in body.lower() or "job offer" not in body.lower():
+            logger.info(" Opening Job Offers to refresh weighted word count...")
+            await page.goto(
+                config.TARGET_URL,
+                timeout=config.PAGE_LOAD_TIMEOUT,
+                wait_until="domcontentloaded",
+            )
+            await page.wait_for_timeout(1500)
+
+
 async def get_actual_claimed_words_from_portal(page: Page) -> int:
     """
     Scrape the actual 'Weighted Words' count directly from the ATMS Job Offers page.
     This is more reliable than tracking manually.
     """
     try:
-        # Wait for page to load
-        await page.wait_for_timeout(1000)
-        
-        # Look for the weighted words counter in the page
-        # ATMS shows it as "Weighted Words\n20,113\nout of 20,000"
-        page_text = await page.locator("body").text_content()
-        
-        # Pattern to match "Weighted Words" followed by a number
-        match = re.search(r'Weighted\s*Words[:\s]*([\d,]+)', page_text or "", re.IGNORECASE)
-        if match:
-            words_str = match.group(1).replace(',', '')
-            return int(words_str)
-        
-        # Fallback: Try to find it in the sidebar or header
+        await ensure_job_offers_page(page)
+        await page.wait_for_timeout(800)
+
+        page_text = await page.locator("body").text_content() or ""
+
+        patterns = [
+            r"Weighted\s*Words[:\s]*([\d,]+)",
+            r"([\d,]+)\s*(?:weighted\s*)?words?\s*out\s*of\s*[\d,]+",
+            r"out\s*of\s*[\d,]+\s*.*?([\d,]+)\s*weighted",
+        ]
+        for pattern in patterns:
+            match = re.search(pattern, page_text, re.IGNORECASE | re.DOTALL)
+            if match:
+                return int(match.group(1).replace(",", ""))
+
         try:
             weighted_locator = page.locator("text=Weighted Words").first
             if await weighted_locator.is_visible():
                 parent_text = await weighted_locator.locator("..").text_content()
-                match = re.search(r'(\d+[\d,]*)', parent_text or "")
+                match = re.search(r"([\d,]+)", parent_text or "")
                 if match:
-                    return int(match.group(1).replace(',', ''))
-        except:
+                    return int(match.group(1).replace(",", ""))
+        except Exception:
             pass
-            
-        logger.warning("Could not extract weighted words from portal")
-        return load_claimed_words()  # Fallback to saved count
-        
+
+        logger.warning(
+            f"Could not extract weighted words (url={page.url.split('?')[0]}). "
+            "Using last saved count."
+        )
+        return load_claimed_words()
+
     except Exception as e:
         logger.error(f"Error scraping word count from portal: {e}")
         return load_claimed_words()
@@ -321,8 +343,14 @@ async def check_and_claim(page: Page) -> tuple[bool, int]:
         except ValueError:
             claimed_words = 0
             
-        # Get ACTUAL total from portal instead of just adding
-        actual_total = await get_actual_claimed_words_from_portal(page)
+        await page.wait_for_timeout(max(2000, config.WAIT_AFTER_CLAIM * 500))
+        prior = load_claimed_words()
+        actual_total = prior
+        for _ in range(5):
+            actual_total = await get_actual_claimed_words_from_portal(page)
+            if actual_total > prior or prior == 0:
+                break
+            await page.wait_for_timeout(1500)
         save_claimed_words(actual_total)
         
         await notify_job_claimed(

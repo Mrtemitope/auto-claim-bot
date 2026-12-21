@@ -15,6 +15,7 @@ from .claimer import (
     save_claimed_words,
     get_actual_claimed_words_from_portal
 )
+from .translator.editor_kind import detect_editor_kind
 from .translator.job_kind import is_scoring_job
 from .translator.job_processor import JobProcessor
 from .translator.notifier import notify_job_completed, notify_session_summary
@@ -48,13 +49,14 @@ def _configure_file_logging() -> None:
 async def _return_to_claiming_loop(page: Page) -> None:
     """After Current Jobs is empty, resume the Job Offers claiming loop."""
     set_mode("claiming")
-    save_claimed_words(0)
     await notify_claiming_resumed()
     logger.info("🔄 Queue cleared. Auto-switching to CLAIMING...")
     try:
-        if "offers" not in page.url.lower():
-            await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
-            await page.wait_for_timeout(2000)
+        await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(2000)
+        refreshed = await get_actual_claimed_words_from_portal(page)
+        save_claimed_words(refreshed)
+        logger.info(f"📊 Claimed words after processing: {refreshed}")
     except Exception as exc:
         logger.warning(f"Could not open Job Offers after processing: {exc}")
 
@@ -131,6 +133,11 @@ async def _work_open_job(page: Page, processor: JobProcessor, opened: dict) -> s
     """Run one open job. Scoring jobs branch; MTPE stays on the DeepL path."""
     label = str(opened.get("label") or opened.get("title") or "job")
     kind = str(opened.get("kind") or ("scoring" if is_scoring_job(label) else "mtpe"))
+    detected = await detect_editor_kind(page)
+    if detected != "unknown":
+        if kind != detected:
+            logger.info(f"Editor UI kind={detected} (list card suggested {kind}).")
+        kind = detected
     logger.info(f"Processing job: {label} | kind={kind}")
 
     if kind == "scoring":
@@ -238,9 +245,19 @@ async def unified_24_7_loop(page: Page) -> bool:
         try:
             mode = get_mode()
             logger.info(f"🔧 Current bot mode: {mode.upper()}")
-            
-            # Get actual word count from portal
-            total_claimed_words = await get_actual_claimed_words_from_portal(page)
+
+            should_process_mode = mode == "processing"
+            if mode == "claiming" and "offers" not in page.url.lower():
+                logger.info("🔄 Navigating to Job Offers page to claim...")
+                await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+                await page.wait_for_timeout(2000)
+
+            if should_process_mode or "twe.atms" in page.url.lower():
+                total_claimed_words = load_claimed_words()
+            else:
+                total_claimed_words = await get_actual_claimed_words_from_portal(page)
+                save_claimed_words(total_claimed_words)
+
             logger.info(f"📊 Current claimed words: {total_claimed_words} / {WORD_LIMIT}")
             write_status(
                 mode=mode,
@@ -250,19 +267,11 @@ async def unified_24_7_loop(page: Page) -> bool:
                 bot_running=True,
             )
 
-            # Check if we should be in claiming mode
-            should_claim = (mode == "claiming" and total_claimed_words < WORD_LIMIT)
-            
-            # Check if we should be in processing mode
-            should_process = (mode == "processing" or total_claimed_words >= WORD_LIMIT)
+            should_claim = mode == "claiming" and total_claimed_words < WORD_LIMIT
+            should_process = should_process_mode or total_claimed_words >= WORD_LIMIT
 
             if should_claim:
                 # --- CLAIMING PHASE ---
-                current_url = page.url.lower()
-                if "offers" not in current_url:
-                    logger.info("🔄 Navigating to Job Offers page to claim...")
-                    await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
-                    await page.wait_for_timeout(3000)
 
                 check_count += 1
                 if check_count % 60 == 0:
