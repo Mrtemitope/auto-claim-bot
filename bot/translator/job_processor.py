@@ -12,7 +12,7 @@ from .. import config
 from ..atms_urls import is_auth_url, is_editor_url
 from ..claimer import submit_login_on_page
 from .editor_kind import detect_editor_kind
-from .job_kind import is_scoring_job, job_filename
+from .job_kind import is_scoring_job, job_filename, weighted_words_from_job_card
 
 JOBS_URL = "https://portal.atms.a2z.com/jobs"
 _OPEN_NAME = re.compile(r"^\s*open\s*$", re.I)
@@ -42,6 +42,24 @@ _ROW_KEY_JS = """el => {
         node = node.parentElement;
     }
     return best.slice(0, 220);
+}"""
+
+_ROW_TEXT_JS = """el => {
+    const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const isOpen = (node) => /^\\s*open\\s*$/i.test(norm(node.innerText || node.getAttribute('aria-label') || ''));
+    let best = norm(el.innerText || el.getAttribute('aria-label') || '');
+    let node = el.parentElement;
+    while (node && node !== document.body) {
+        let opens = 0;
+        for (const button of node.querySelectorAll('button, a, [role="button"]')) {
+            if (isOpen(button)) opens += 1;
+        }
+        if (opens > 1) break;
+        const text = norm(node.innerText);
+        if (text.length > best.length) best = text;
+        node = node.parentElement;
+    }
+    return best;
 }"""
 
 
@@ -101,7 +119,8 @@ class JobProcessor:
             job_id = _job_id_from_url(href)
             if job_id and job_id in attempted:
                 continue
-            
+
+            card_weighted = weighted_words_from_job_card(await self._row_text(button))
             tried_new = True
             attempted.add(key)
             if job_id:
@@ -185,6 +204,7 @@ class JobProcessor:
                     "mode": "job",
                     "title": title,
                     "kind": kind,
+                    "weighted_words": card_weighted,
                 }
             else:
                 logger.warning(f"Web Editor elements did not load for {key}.")
@@ -216,7 +236,8 @@ class JobProcessor:
         key = await self._row_key(button)
         if key in attempted:
             return None
-        
+
+        card_weighted = weighted_words_from_job_card(await self._row_text(button))
         attempted.add(key)
         logger.info("No individual Open buttons succeeded; clicking Open All.")
         
@@ -253,6 +274,7 @@ class JobProcessor:
                 "mode": "all",
                 "title": title,
                 "kind": kind,
+                "weighted_words": card_weighted,
             }
         
         logger.warning("Web Editor did not load after Open All.")
@@ -383,6 +405,61 @@ class JobProcessor:
             await self._wait_for_jobs_list()
         except Exception as exc:
             logger.error(f"Failed to return to jobs list: {exc}")
+
+    async def remaining_weighted_words(self) -> int | None:
+        """Sum Weighted words still listed on Current Jobs. Stays on that page."""
+        try:
+            await self._goto_jobs()
+            total = 0
+            parsed = 0
+            missing = 0
+            seen: set[str] = set()
+            while True:
+                page_total, page_parsed, page_missing = await self._sum_visible_weighted(seen)
+                total += page_total
+                parsed += page_parsed
+                missing += page_missing
+                if not await self.go_to_next_page():
+                    break
+            await self._goto_jobs()
+            if missing:
+                logger.warning(
+                    f"Current Jobs had {missing} card(s) without a Weighted wordcount."
+                )
+                return None
+            if parsed == 0 and await self._has_open_control():
+                return None
+            return total
+        except Exception as exc:
+            logger.warning(f"Could not sum remaining Current Jobs words: {exc}")
+            try:
+                await self._goto_jobs()
+            except Exception:
+                pass
+            return None
+
+    async def _sum_visible_weighted(self, seen: set[str]) -> tuple[int, int, int]:
+        individual = self._controls(_OPEN_NAME)
+        btn_count = await individual.count()
+        total = 0
+        parsed = 0
+        missing = 0
+        for index in range(btn_count):
+            button = individual.nth(index)
+            if not await button.is_visible():
+                continue
+            card_text = await self._row_text(button)
+            marker = job_filename(card_text) or card_text[:120]
+            if marker in seen:
+                continue
+            seen.add(marker)
+            weighted = weighted_words_from_job_card(card_text)
+            if weighted is None:
+                missing += 1
+                continue
+            total += weighted
+            parsed += 1
+        return total, parsed, missing
 
     async def go_to_next_page(self) -> bool:
         """Click a Next control on the jobs list, if one is enabled."""
@@ -539,6 +616,13 @@ class JobProcessor:
         except Exception:
             key = ""
         return key or "unknown-job"
+
+    async def _row_text(self, button) -> str:
+        try:
+            text = await button.evaluate(_ROW_TEXT_JS)
+        except Exception:
+            text = ""
+        return text or await self._row_key(button)
 
     async def _click_first(self, name: re.Pattern[str]) -> bool:
         locator = self._controls(name)

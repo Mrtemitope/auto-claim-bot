@@ -2,7 +2,7 @@
 
 from bot.translator.ai_engine import parse_score_response
 from bot.translator.issue_type_map import ui_issue_label
-from bot.translator.job_kind import is_scoring_job, job_filename
+from bot.translator.job_kind import is_scoring_job, job_filename, weighted_words_from_job_card
 from bot.translator.scoring_job import contiguous_pending_rows
 from bot.translator.scoring_progress import job_open_priority
 from bot.translator.segment_processor import SegmentProcessor
@@ -22,6 +22,20 @@ def test_job_filename():
     assert job_filename(
         "audit_mqm_input_retail_ja_jp_zh_cn_translations_261216_batch1_part1.xlf 29301 words"
     ).startswith("audit_mqm")
+
+
+def test_weighted_words_from_job_card():
+    card = (
+        "Pasted text.txt 146 words / 1 files / - days Complete Open "
+        "Due Date November 4, 2026 12:00 PM EST Price €4.32 Media Type Website "
+        "Language Arc ja-JP ➡ zh-CN Wordcount (Raw/Weighted) 146 / 74 "
+        "Subject Internet, E-Commerce"
+    )
+    assert weighted_words_from_job_card(card) == 74
+    assert weighted_words_from_job_card(
+        "job.docx 2,149 words Wordcount (Raw/Weighted) 2,149 / 1,094"
+    ) == 1094
+    assert weighted_words_from_job_card("job.xlf 51 words / 1 files") is None
 
 
 def test_parse_score_response_ok():

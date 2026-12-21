@@ -46,6 +46,43 @@ def _configure_file_logging() -> None:
     )
 
 
+def _write_claimed_words(total: int, page_url: str = "") -> int:
+    save_claimed_words(total)
+    write_status(
+        mode=get_mode(),
+        claimed_words=total,
+        word_limit=WORD_LIMIT,
+        page_url=page_url,
+        bot_running=True,
+    )
+    logger.info(f"📊 Claim pool: {total} / {WORD_LIMIT}")
+    return total
+
+
+async def _publish_claimed_words(page: Page) -> int:
+    """Read remaining claimed words from Job Offers and push them to the dashboard."""
+    total = await get_actual_claimed_words_from_portal(page)
+    return _write_claimed_words(total, page.url)
+
+
+async def _publish_remaining_from_current_jobs(
+    processor: JobProcessor,
+    *,
+    completed_weighted: int | None = None,
+) -> int:
+    """Update the claim pool from Current Jobs. Does not open Job Offers."""
+    remaining = await processor.remaining_weighted_words()
+    if remaining is None and completed_weighted:
+        remaining = max(0, load_claimed_words() - int(completed_weighted))
+        logger.info(
+            f"Claim pool fallback: subtracted {completed_weighted} weighted words."
+        )
+    if remaining is None:
+        remaining = load_claimed_words()
+        logger.warning("Could not read remaining weighted words from Current Jobs.")
+    return _write_claimed_words(remaining, processor.page.url)
+
+
 async def _return_to_claiming_loop(page: Page) -> None:
     """After Current Jobs is empty, resume the Job Offers claiming loop."""
     set_mode("claiming")
@@ -54,8 +91,7 @@ async def _return_to_claiming_loop(page: Page) -> None:
     try:
         await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_timeout(2000)
-        refreshed = await get_actual_claimed_words_from_portal(page)
-        save_claimed_words(refreshed)
+        refreshed = await _publish_claimed_words(page)
         logger.info(f"📊 Claimed words after processing: {refreshed}")
     except Exception as exc:
         logger.warning(f"Could not open Job Offers after processing: {exc}")
@@ -121,6 +157,11 @@ async def process_all_available_jobs(page: Page) -> dict[str, int]:
         outcome = await _work_open_job(processor.page, processor, opened)
         if outcome == "completed":
             completed += 1
+            weighted = opened.get("weighted_words")
+            await _publish_remaining_from_current_jobs(
+                processor,
+                completed_weighted=int(weighted) if weighted is not None else None,
+            )
         else:
             skipped += 1
         
@@ -309,6 +350,7 @@ async def unified_24_7_loop(page: Page) -> bool:
                     await page.reload()
                     continue
 
+                await _publish_remaining_from_current_jobs(processor)
                 summary = await process_all_available_jobs(page)
                 logger.info(
                     f"📊 Processing complete. Completed: {summary['completed']}, "
