@@ -10,33 +10,38 @@ from .ai_engine import ai_engine
 
 _FIND_ROWS_JS = """
 () => {
+    const norm = (value) => (value || '').replace(/\\s+/g, ' ').trim();
+    const seqOf = (target, index) => {
+        const row = target.closest('tr') || target.parentElement;
+        if (!row) return index + 1;
+        const cells = row.querySelectorAll('td, th, .twe_id, .id');
+        for (const cell of cells) {
+            if (cell.querySelector('.twe_target, .twe_source, .te_txt')) continue;
+            const raw = norm(cell.innerText);
+            if (/^\\d{1,5}$/.test(raw)) return Number(raw);
+        }
+        return index + 1;
+    };
     const rows = [];
-    const targets = document.querySelectorAll('.twe_target');
-    
-    targets.forEach((target, index) => {
+    document.querySelectorAll('.twe_target').forEach((target, index) => {
         const targetTxt = target.querySelector('.te_txt');
-        const targetText = targetTxt ? targetTxt.innerText.trim() : '';
-        
+        const targetText = targetTxt ? norm(targetTxt.innerText) : '';
         let sourceText = '';
         const parent = target.parentElement;
         if (parent) {
             const source = parent.querySelector('.twe_source');
             if (source) {
                 const sourceTxt = source.querySelector('.te_txt');
-                sourceText = sourceTxt ? sourceTxt.innerText.trim() : '';
+                sourceText = sourceTxt ? norm(sourceTxt.innerText) : '';
             }
         }
-        
         if (!sourceText && target.previousElementSibling) {
             const prevSource = target.previousElementSibling.querySelector('.twe_source, .te_txt');
-            if (prevSource) {
-                sourceText = prevSource.innerText.trim();
-            }
+            if (prevSource) sourceText = norm(prevSource.innerText);
         }
-
         if (sourceText || targetText) {
             rows.push({
-                id: index + 1,
+                id: seqOf(target, index),
                 source: sourceText,
                 target: targetText
             });
@@ -326,8 +331,9 @@ class SegmentProcessor:
         logger.info("Extracting segments from Web Editor...")
         try:
             await self.page.wait_for_timeout(1000)
-            
-            segments = await self.page.evaluate(_FIND_ROWS_JS)
+            await self.scroll_to_top()
+            await self.page.wait_for_timeout(500)
+            segments = await self._collect_segments_across_scroll()
             
             if not segments:
                 logger.warning("No segments found. The editor might still be loading or selectors need adjustment.")
@@ -681,22 +687,63 @@ class SegmentProcessor:
         logger.info("All segments translated.")
         return translated
 
+    async def _collect_segments_across_scroll(self) -> list[dict]:
+        """Merge segment rows while scrolling; virtualized grids only mount a window at once."""
+        by_id: dict[int, dict] = {}
+        stagnant = 0
+        for _ in range(80):
+            chunk = await self.page.evaluate(_FIND_ROWS_JS)
+            before = len(by_id)
+            for row in chunk or []:
+                try:
+                    seg_id = int(row.get("id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if seg_id <= 0:
+                    continue
+                by_id[seg_id] = {
+                    "id": seg_id,
+                    "source": str(row.get("source") or ""),
+                    "target": str(row.get("target") or ""),
+                }
+            if len(by_id) == before:
+                stagnant += 1
+            else:
+                stagnant = 0
+            if stagnant >= 3:
+                break
+            if not await self.scroll_next_window(gentle=True):
+                stagnant += 1
+                if stagnant >= 3:
+                    break
+            await self.page.wait_for_timeout(400)
+        await self.scroll_to_top()
+        await self.page.wait_for_timeout(300)
+        return [by_id[k] for k in sorted(by_id)]
+
     async def fill_all_segments(self, translated_segments: list[dict]) -> int:
         """Paste each translation into its target cell and confirm the row."""
         logger.info(f"Filling {len(translated_segments)} segments...")
+        await self.scroll_to_top()
+        await self.page.wait_for_timeout(500)
         filled = 0
         for segment in translated_segments:
-            ok = await self.fill_segment(
-                segment["id"],
-                segment["target"],
-                segment.get("source", ""),
-            )
+            seq = int(segment["id"])
+            if not await self.scroll_to_segment(seq):
+                logger.warning(f"Could not scroll to segment {seq}.")
+                ok = False
+            else:
+                ok = await self.fill_number(
+                    seq,
+                    segment["target"],
+                    segment.get("source", ""),
+                )
             if ok:
                 filled += 1
             else:
-                logger.warning(f"Could not fill segment {segment['id']}.")
+                logger.warning(f"Could not fill segment {seq}.")
             
-            if segment["id"] % 10 == 0:
+            if seq % 10 == 0:
                 logger.info(f"Filled {filled}/{len(translated_segments)} segments...")
                 
         logger.info(f"Filled {filled}/{len(translated_segments)} segments.")
@@ -793,10 +840,13 @@ class SegmentProcessor:
             if await target.count() == 0:
                 return False
             await target.scroll_into_view_if_needed()
-            await self.page.wait_for_timeout(200)
+            await self.page.wait_for_timeout(250)
             cell = target.locator(".te_textarea_container, textarea, .te_txt").first
-            await cell.click(timeout=3000)
-            await self.page.wait_for_timeout(100)
+            try:
+                await cell.click(timeout=5000)
+            except Exception:
+                await target.click(timeout=5000)
+            await self.page.wait_for_timeout(150)
             return True
         except Exception:
             return False

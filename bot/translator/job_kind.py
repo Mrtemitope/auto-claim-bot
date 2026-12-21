@@ -25,10 +25,9 @@ def job_filename(row_text: str) -> str:
 
 
 def is_scoring_job(row_text: str) -> bool:
-    """True when the file name begins with ``audit`` or ``QA``.
-
-    Matching ignores case. ``audit_mqm_...xlf`` and ``QA_...xlf`` are scoring
-    jobs. Any other file name stays on the ordinary MTPE path.
-    """
+    """True for audit/QA filenames or portal cards titled ``QA for jobPart``."""
+    text = " ".join(str(row_text or "").split()).casefold()
+    if "qa for jobpart" in text or text.startswith("qa for "):
+        return True
     name = job_filename(row_text).casefold()
     return any(name.startswith(prefix) for prefix in _SCORING_PREFIXES)
