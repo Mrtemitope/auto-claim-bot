@@ -9,6 +9,8 @@ from loguru import logger
 from playwright.async_api import Page, TimeoutError as PlaywrightTimeout
 
 from .. import config
+from ..atms_urls import is_auth_url, is_editor_url
+from ..claimer import submit_login_on_page
 from .job_kind import is_scoring_job, job_filename
 from .scoring_progress import job_open_priority
 
@@ -17,12 +19,6 @@ _OPEN_NAME = re.compile(r"^\s*open\s*$", re.I)
 _OPEN_ALL_NAME = re.compile(r"^\s*open\s+all\s*$", re.I)
 _COMPLETE_NAME = re.compile(r"^\s*(complete|submit)\s*$", re.I)
 _NEXT_NAME = re.compile(r"^\s*next(\s+page)?\s*$", re.I)
-
-
-def _is_editor_url(url: str) -> bool:
-    """True when the page is the translation web editor."""
-    lowered = str(url or "").lower()
-    return "twe.atms.a2z.com" in lowered or "/translation" in lowered
 
 
 def _job_id_from_url(url: str) -> str:
@@ -118,60 +114,54 @@ class JobProcessor:
             click_success = False
             opened_new_tab = False
             
-            # STRATEGY 1: Look for a direct href on the button or its parent <a> tag
-            if href and "twe" in href.lower():
-                logger.info(f"🔗 Found direct TWE href. Navigating directly to: {href}")
+            # STRATEGY 1: Click Open (portal SSO + popup is more reliable than bare TWE URLs)
+            try:
+                async with self.page.expect_popup(timeout=8000) as popup_info:
+                    await button.click(force=True, timeout=5000)
+
+                new_page = await popup_info.value
+                logger.info("Caught new tab opening! Switching to it...")
+                self.page = new_page
+                opened_new_tab = True
+                await self.page.bring_to_front()
+                click_success = True
+            except PlaywrightTimeout:
+                logger.warning("No new tab opened. Trying direct href / JS click...")
+
+            if not click_success and href and "twe" in href.lower():
+                logger.info(f"🔗 Navigating to TWE href: {href}")
                 try:
                     await self.page.goto(href, wait_until="domcontentloaded", timeout=30000)
                     click_success = True
                 except Exception as exc:
                     logger.warning(f"Direct navigation failed: {exc}")
-            
+
             if not click_success:
-                # STRATEGY 2: Expect a popup (new tab) on click
                 try:
-                    async with self.page.expect_popup(timeout=8000) as popup_info:
-                        await button.click(force=True, timeout=5000)
-                    
-                    new_page = await popup_info.value
-                    logger.info("Caught new tab opening! Switching to it...")
-                    self.page = new_page
-                    opened_new_tab = True
-                    await self.page.bring_to_front()
+                    await button.evaluate("el => { el.click(); }")
                     click_success = True
-                except PlaywrightTimeout:
-                    logger.warning("No new tab opened. Trying JS click...")
-                
-                if not click_success:
-                    # STRATEGY 3: Pure JS click as last resort
-                    try:
-                        await button.evaluate("el => { el.click(); }")
-                        click_success = True
-                        logger.info("JS evaluation click succeeded.")
-                    except Exception as exc:
-                        logger.warning(f"JS click failed: {exc}")
-            
+                    logger.info("JS evaluation click succeeded.")
+                except Exception as exc:
+                    logger.warning(f"JS click failed: {exc}")
+
             if not click_success:
                 continue
 
-            logger.info("Waiting for Web Editor URL...")
-            if not _is_editor_url(self.page.url):
-                try:
-                    await self.page.wait_for_url(_is_editor_url, timeout=15000)
-                except PlaywrightTimeout:
-                    pass
-            if _is_editor_url(self.page.url):
-                logger.info("URL is now the Web Editor.")
-            else:
-                logger.warning(f"URL didn't change to TWE. Current URL: {self.page.url}")
+            ready, auth_bail = await self._ensure_editor_ready()
+            if auth_bail:
+                if opened_new_tab and not self.page.is_closed():
+                    await self.page.close()
+                self.page = original_page
+                return {"error": "auth_required"}
+
+            if not ready:
+                logger.warning(f"Web Editor did not become ready for {key}.")
                 if opened_new_tab and not self.page.is_closed():
                     await self.page.close()
                 self.page = original_page
                 await self._goto_jobs()
                 continue
-            
-            await self.page.wait_for_timeout(3000)
-            
+
             if await self._wait_for_editor():
                 title = await self.page.title()
                 kind = "scoring" if is_scoring_job(key) else "mtpe"
@@ -231,9 +221,12 @@ class JobProcessor:
                 if "twe.atms.a2z.com" not in current and "translation" not in current:
                     return None
                 
-        await self.page.wait_for_timeout(3000)
-        
-        if await self._wait_for_editor():
+        ready, auth_bail = await self._ensure_editor_ready()
+        if auth_bail:
+            self.page = original_page
+            return {"error": "auth_required"}
+
+        if ready and await self._wait_for_editor():
             title = await self.page.title()
             kind = "scoring" if is_scoring_job(key) else "mtpe"
             logger.info(f"Web Editor successfully loaded via Open All: {title} | kind={kind}")
@@ -387,19 +380,46 @@ class JobProcessor:
             logger.warning(f"Could not open the next jobs page: {exc}")
             return False
 
+    async def _ensure_editor_ready(self) -> tuple[bool, bool]:
+        """Wait for TWE; complete Cognito OAuth if needed. Returns (ready, auth_bail)."""
+        logger.info("Waiting for Web Editor URL...")
+        try:
+            if not is_editor_url(self.page.url):
+                await self.page.wait_for_url(is_editor_url, timeout=20000)
+        except PlaywrightTimeout:
+            pass
+
+        if is_auth_url(self.page.url):
+            logger.warning("TWE OAuth sign-in required. Completing auth on current page...")
+            if not await submit_login_on_page(self.page):
+                return False, True
+            try:
+                await self.page.wait_for_url(is_editor_url, timeout=config.PAGE_LOAD_TIMEOUT)
+            except PlaywrightTimeout:
+                logger.warning(f"Editor URL not reached after auth. Current: {self.page.url.split('?')[0]}")
+                return False, is_auth_url(self.page.url)
+
+        if is_editor_url(self.page.url):
+            logger.info("URL is the Web Editor.")
+            await self.page.wait_for_timeout(3000)
+            return True, False
+
+        logger.warning(f"URL is not the editor: {self.page.url.split('?')[0]}")
+        return False, False
+
     async def _wait_for_editor(self) -> bool:
         """SMART WAIT: Uses exact signals discovered from live DOM inspection."""
         try:
             current_url = self.page.url
             logger.info(f"Current URL: {current_url}")
-            
-            # 1. Wait for the URL to change to the TWE subdomain
-            if "twe.atms.a2z.com" not in current_url.lower() and "translation" not in current_url.lower():
+
+            if is_auth_url(current_url):
+                logger.warning("Still on auth page; editor cannot load.")
+                return False
+
+            if not is_editor_url(current_url):
                 try:
-                    await self.page.wait_for_url(
-                        lambda url: "twe.atms.a2z.com" in url.lower() or "translation" in url.lower(), 
-                        timeout=15000
-                    )
+                    await self.page.wait_for_url(is_editor_url, timeout=15000)
                     logger.info("Navigated to Web Editor URL.")
                 except PlaywrightTimeout:
                     logger.warning("URL still hasn't changed to TWE.")

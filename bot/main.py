@@ -90,8 +90,24 @@ async def process_all_available_jobs(page: Page) -> dict[str, int]:
     jobs_processed = 0
 
     # Loop until no more jobs can be opened on any page
+    auth_retries = 0
     while True:
         opened = await processor.open_next_job(attempted)
+        if opened and opened.get("error") == "auth_required":
+            auth_retries += 1
+            if auth_retries > 2:
+                logger.error("TWE auth failed after retries; leaving jobs queued.")
+                await notify_error("TWE OAuth login failed while opening jobs. Check cloud credentials.")
+                break
+            logger.warning("Re-authenticating portal session before opening jobs again...")
+            from .claimer import login
+
+            if await login(page):
+                attempted.clear()
+                if await processor.navigate_to_jobs():
+                    continue
+            break
+
         if not opened:
             # No more jobs on this page, try next page
             if await processor.go_to_next_page():

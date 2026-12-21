@@ -89,16 +89,22 @@ async def notify_error(message: str) -> None:
     except ImportError:
         await core_notify_error(message)
 
-async def login(page: Page) -> bool:
-    logger.info(f" Navigating to login page: {config.LOGIN_URL}")
-    await page.goto(config.LOGIN_URL, timeout=config.PAGE_LOAD_TIMEOUT, wait_until="domcontentloaded")
-    await page.wait_for_timeout(3000)
+def _url_needs_sign_in(url: str) -> bool:
+    from .atms_urls import is_auth_url
 
-    if "login" not in page.url.lower() and "signin" not in page.url.lower():
-        logger.info(" Already logged in (session persisted)")
+    lowered = str(url or "").lower()
+    if is_auth_url(url):
+        return True
+    return "login" in lowered or "signin" in lowered
+
+
+async def submit_login_on_page(page: Page) -> bool:
+    """Complete sign-in on the current page (portal or Cognito OAuth)."""
+    if not _url_needs_sign_in(page.url):
+        logger.info(" Session already active on current page.")
         return True
 
-    logger.info(" Filling login form...")
+    logger.info(" Filling login form on current page...")
     await page.screenshot(path=f"{config.LOG_DIR}/debug_before_login.png")
 
     try:
@@ -134,7 +140,10 @@ async def login(page: Page) -> bool:
             await quick_signin_el.click(force=True)
             await page.wait_for_timeout(2000)
             try:
-                await page.wait_for_url(lambda url: "login" not in url.lower() and "signin" not in url.lower(), timeout=config.PAGE_LOAD_TIMEOUT)
+                await page.wait_for_url(
+                    lambda url: not _url_needs_sign_in(url),
+                    timeout=config.PAGE_LOAD_TIMEOUT,
+                )
             except PlaywrightTimeout:
                 pass
             logger.success(" Quick sign-in successful!")
@@ -171,7 +180,10 @@ async def login(page: Page) -> bool:
         await submit_el.click(force=True)
 
         try:
-            await page.wait_for_url(lambda url: "login" not in url.lower() and "signin" not in url.lower(), timeout=config.PAGE_LOAD_TIMEOUT)
+            await page.wait_for_url(
+                lambda url: not _url_needs_sign_in(url),
+                timeout=config.PAGE_LOAD_TIMEOUT,
+            )
         except PlaywrightTimeout:
             logger.warning(f" Login redirect timeout, but continuing. Current URL: {page.url}")
 
@@ -181,6 +193,19 @@ async def login(page: Page) -> bool:
         logger.error(f" Login error: {e}")
         await page.screenshot(path=f"{config.LOG_DIR}/login_error.png")
         return False
+
+
+async def login(page: Page) -> bool:
+    logger.info(f" Navigating to login page: {config.LOGIN_URL}")
+    await page.goto(config.LOGIN_URL, timeout=config.PAGE_LOAD_TIMEOUT, wait_until="domcontentloaded")
+    await page.wait_for_timeout(3000)
+
+    if not _url_needs_sign_in(page.url):
+        logger.info(" Already logged in (session persisted)")
+        return True
+
+    return await submit_login_on_page(page)
+
 
 async def extract_job_details_before_claim(page: Page) -> dict:
     """Extract job details from the currently visible job offer card."""
