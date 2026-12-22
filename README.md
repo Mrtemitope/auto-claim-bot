@@ -89,10 +89,11 @@ With `python -m bot.main` running, the control API listens on **8765** (`bot/con
 - `GET /api/status` — mode, words, URL, `bot_running`, recent log lines
 - `GET /api/mode`
 - `POST /api/mode` with JSON `{"mode":"claiming"}` or `processing`
+- `POST /api/refresh` — queue a portal refresh for the worker's next safe loop boundary
 
 Optional auth: set `CONTROL_API_TOKEN`; send `Authorization: Bearer <token>` or header `X-Control-Token`. CORS: `CONTROL_CORS_ORIGIN`.
 
-Streamlit UI (`control_ui/`): mode, progress bar toward 20k, worker status, Claiming / Processing / Refresh, log tail (polls every few seconds). Local run:
+Streamlit UI (`control_ui/`): mode, progress bar toward 20k, worker state, Claiming / Processing, dashboard refresh, portal refresh, and log tail. The worker reports stale heartbeats and authentication-required state instead of presenting old status as online. Local run:
 
 ```powershell
 pip install -r control_ui/requirements.txt

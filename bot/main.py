@@ -7,6 +7,7 @@ from loguru import logger
 from playwright.async_api import Page
 
 from .browser import create_browser
+from .commands import consume_command
 from .claimer import (
     login, 
     check_and_claim, 
@@ -15,6 +16,7 @@ from .claimer import (
     save_claimed_words,
     get_actual_claimed_words_from_portal
 )
+from .atms_urls import is_auth_url
 from .translator.editor_kind import detect_editor_kind
 from .translator.job_kind import is_scoring_job
 from .translator.job_processor import JobProcessor
@@ -30,9 +32,11 @@ from .notifier import (
 from . import config
 from .control_server import start_control_server
 from .mode_manager import get_mode, set_mode
-from .runtime_status import write_status
+from .runtime_status import read_status, write_status
 
 WORD_LIMIT = 20000  # The threshold to switch from claiming to processing
+HEARTBEAT_INTERVAL = 5
+AUTH_RETRY_DELAY = 60
 
 
 def _configure_file_logging() -> None:
@@ -95,6 +99,122 @@ async def _return_to_claiming_loop(page: Page) -> None:
         logger.info(f"📊 Claimed words after processing: {refreshed}")
     except Exception as exc:
         logger.warning(f"Could not open Job Offers after processing: {exc}")
+
+
+async def _status_heartbeat(page: Page, status_state: dict[str, str]) -> None:
+    """Keep the dashboard heartbeat fresh during long-running jobs."""
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL)
+        try:
+            page_url = page.url if not page.is_closed() else ""
+        except Exception:
+            page_url = ""
+        write_status(
+            bot_running=True,
+            state=status_state.get("state", "running"),
+            page_url=page_url,
+            last_error=status_state.get("last_error", ""),
+        )
+
+
+async def _reauthenticate_if_needed(page: Page, status_state: dict[str, str]) -> bool:
+    """Re-authenticate once when the portal sends the worker to Cognito."""
+    if not is_auth_url(page.url):
+        return True
+
+    status_state["state"] = "auth_required"
+    status_state["last_error"] = "Portal session requires sign-in."
+    write_status(
+        bot_running=False,
+        state="auth_required",
+        page_url=page.url,
+        last_error=status_state["last_error"],
+    )
+    logger.warning("Portal session is on the sign-in page. Re-authenticating...")
+
+    if await login(page):
+        status_state["state"] = "running"
+        status_state["last_error"] = ""
+        write_status(
+            bot_running=True,
+            state="running",
+            page_url=page.url,
+            last_error="",
+        )
+        logger.info("Portal session restored.")
+        return True
+
+    logger.error("Portal sign-in did not complete. Pausing the worker for retry.")
+    return False
+
+
+async def _run_pending_command(page: Page, status_state: dict[str, str]) -> bool:
+    """Execute one queued control command at a safe loop boundary."""
+    command = consume_command()
+    if not command:
+        return True
+
+    command_name = str(command.get("command") or "")
+    request_id = str(command.get("request_id") or "unknown")
+    if command_name != "refresh_portal":
+        logger.warning(f"Ignoring unknown worker command: {command_name}")
+        write_status(
+            last_command=request_id,
+            command_status="rejected",
+            last_error=f"Unknown command: {command_name}",
+        )
+        return True
+
+    logger.info(f"Refreshing portal for dashboard request {request_id}...")
+    status_state["state"] = "refreshing"
+    write_status(
+        bot_running=True,
+        state="refreshing",
+        page_url=page.url,
+        last_command=request_id,
+        command_status="running",
+        last_error="",
+    )
+    try:
+        await page.reload(
+            wait_until="domcontentloaded",
+            timeout=config.PAGE_LOAD_TIMEOUT,
+        )
+        await page.wait_for_timeout(1500)
+        if not await _reauthenticate_if_needed(page, status_state):
+            write_status(
+                bot_running=False,
+                state="auth_required",
+                page_url=page.url,
+                last_command=request_id,
+                command_status="failed",
+                last_error="Portal refresh reached the sign-in page.",
+            )
+            return False
+        status_state["state"] = "running"
+        write_status(
+            bot_running=True,
+            state="running",
+            page_url=page.url,
+            last_command=request_id,
+            command_status="completed",
+            last_error="",
+        )
+        logger.info(f"Portal refresh completed for dashboard request {request_id}.")
+        return True
+    except Exception as exc:
+        status_state["state"] = "error"
+        status_state["last_error"] = str(exc)
+        write_status(
+            bot_running=True,
+            state="error",
+            page_url=page.url,
+            last_command=request_id,
+            command_status="failed",
+            last_error=str(exc),
+        )
+        logger.error(f"Portal refresh failed: {exc}")
+        return True
 
 
 def mode_switcher_thread():
@@ -280,95 +400,150 @@ async def unified_24_7_loop(page: Page) -> bool:
     """Alternate between claiming and processing jobs until interrupted."""
     logger.info("🚀 Starting 24/7 Unified Claim & Process Loop...")
     check_count = 0
-    write_status(bot_running=True, word_limit=WORD_LIMIT)
-    
-    while True:
-        try:
-            mode = get_mode()
-            logger.info(f"🔧 Current bot mode: {mode.upper()}")
+    status_state = {"state": "running", "last_error": ""}
+    heartbeat = asyncio.create_task(_status_heartbeat(page, status_state))
+    write_status(
+        bot_running=True,
+        state="running",
+        word_limit=WORD_LIMIT,
+        page_url=page.url,
+        last_error="",
+    )
 
-            should_process_mode = mode == "processing"
-            if mode == "claiming" and "offers" not in page.url.lower():
-                logger.info("🔄 Navigating to Job Offers page to claim...")
-                await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
-                await page.wait_for_timeout(2000)
+    try:
+        while True:
+            try:
+                if not await _run_pending_command(page, status_state):
+                    return False
+                if not await _reauthenticate_if_needed(page, status_state):
+                    write_status(
+                        bot_running=False,
+                        state="auth_required",
+                        page_url=page.url,
+                        last_error="Portal sign-in failed.",
+                    )
+                    return False
 
-            if should_process_mode or "twe.atms" in page.url.lower():
-                total_claimed_words = load_claimed_words()
-            else:
-                total_claimed_words = await get_actual_claimed_words_from_portal(page)
-                save_claimed_words(total_claimed_words)
+                status_state["state"] = "running"
+                status_state["last_error"] = ""
+                mode = get_mode()
+                status_state["state"] = mode
+                logger.info(f"🔧 Current bot mode: {mode.upper()}")
 
-            logger.info(f"📊 Current claimed words: {total_claimed_words} / {WORD_LIMIT}")
-            write_status(
-                mode=mode,
-                claimed_words=total_claimed_words,
-                word_limit=WORD_LIMIT,
-                page_url=page.url,
-                bot_running=True,
-            )
+                should_process_mode = mode == "processing"
+                if mode == "claiming" and "offers" not in page.url.lower():
+                    logger.info("🔄 Navigating to Job Offers page to claim...")
+                    await page.goto(config.TARGET_URL, wait_until="domcontentloaded", timeout=30000)
+                    await page.wait_for_timeout(2000)
+                    if not await _reauthenticate_if_needed(page, status_state):
+                        return False
 
-            should_claim = mode == "claiming" and total_claimed_words < WORD_LIMIT
-            should_process = should_process_mode or total_claimed_words >= WORD_LIMIT
-
-            if should_claim:
-                # --- CLAIMING PHASE ---
-
-                check_count += 1
-                if check_count % 60 == 0:
-                    logger.info("🔄 Periodic hard reload of Offers page...")
-                    try:
-                        await page.reload(wait_until="domcontentloaded", timeout=30000)
-                        await page.wait_for_timeout(3000)
-                    except Exception as e:
-                        logger.warning(f"Periodic reload failed: {e}")
-                    check_count = 0
-
-                claimed, weighted_words = await check_and_claim(page)
-                if claimed:
-                    new_total = await get_actual_claimed_words_from_portal(page)
-                    save_claimed_words(new_total)
-                    logger.info(f"✅ Claimed {weighted_words} words. Total: {new_total}/{WORD_LIMIT}")
-                    if new_total >= WORD_LIMIT:
-                        set_mode("processing")
-                        logger.info("🎯 Word limit reached after claim — switching to PROCESSING.")
-                    await asyncio.sleep(config.CHECK_INTERVAL)
+                if should_process_mode or "twe.atms" in page.url.lower():
+                    total_claimed_words = load_claimed_words()
                 else:
-                    await asyncio.sleep(config.CHECK_INTERVAL)
+                    total_claimed_words = await get_actual_claimed_words_from_portal(page)
+                    if not await _reauthenticate_if_needed(page, status_state):
+                        return False
+                    save_claimed_words(total_claimed_words)
 
-            elif should_process:
-                # --- PROCESSING PHASE ---
-                if total_claimed_words >= WORD_LIMIT:
-                    logger.info(f"🎯 Word limit ({WORD_LIMIT}) reached!")
-                    await notify_word_limit_reached(total_claimed_words)
-                else:
-                    logger.info("🔧 Manual mode switch to PROCESSING")
-
-                processor = JobProcessor(page)
-                if not await processor.navigate_to_jobs():
-                    logger.error("Failed to navigate to Current Jobs. Reloading...")
-                    await page.reload()
-                    continue
-
-                await _publish_remaining_from_current_jobs(processor)
-                summary = await process_all_available_jobs(page)
-                logger.info(
-                    f"📊 Processing complete. Completed: {summary['completed']}, "
-                    f"Skipped: {summary['skipped']}"
+                logger.info(f"📊 Current claimed words: {total_claimed_words} / {WORD_LIMIT}")
+                write_status(
+                    mode=mode,
+                    state=status_state["state"],
+                    claimed_words=total_claimed_words,
+                    word_limit=WORD_LIMIT,
+                    page_url=page.url,
+                    bot_running=True,
+                    last_error="",
                 )
 
-                await _return_to_claiming_loop(page)
-                check_count = 0
-                await asyncio.sleep(config.CHECK_INTERVAL)
+                should_claim = mode == "claiming" and total_claimed_words < WORD_LIMIT
+                should_process = should_process_mode or total_claimed_words >= WORD_LIMIT
 
-        except Exception as e:
-            if "closed" in str(e).lower():
-                logger.warning("🚨 Browser closed unexpectedly. Restarting...")
-                return False
-            
-            logger.error(f"❌ Loop error: {e}")
-            await notify_error(f"Loop error: {e}")
-            await asyncio.sleep(10)
+                if should_claim:
+                    # --- CLAIMING PHASE ---
+
+                    status_state["state"] = "claiming"
+                    check_count += 1
+                    if check_count % 60 == 0:
+                        logger.info("🔄 Periodic hard reload of Offers page...")
+                        try:
+                            await page.reload(wait_until="domcontentloaded", timeout=30000)
+                            await page.wait_for_timeout(3000)
+                        except Exception as e:
+                            logger.warning(f"Periodic reload failed: {e}")
+                        check_count = 0
+
+                    claimed, weighted_words = await check_and_claim(page)
+                    if claimed:
+                        new_total = await get_actual_claimed_words_from_portal(page)
+                        save_claimed_words(new_total)
+                        logger.info(f"✅ Claimed {weighted_words} words. Total: {new_total}/{WORD_LIMIT}")
+                        if new_total >= WORD_LIMIT:
+                            set_mode("processing")
+                            logger.info("🎯 Word limit reached after claim — switching to PROCESSING.")
+                        await asyncio.sleep(config.CHECK_INTERVAL)
+                    else:
+                        await asyncio.sleep(config.CHECK_INTERVAL)
+
+                elif should_process:
+                    # --- PROCESSING PHASE ---
+                    status_state["state"] = "processing"
+                    if total_claimed_words >= WORD_LIMIT:
+                        logger.info(f"🎯 Word limit ({WORD_LIMIT}) reached!")
+                        await notify_word_limit_reached(total_claimed_words)
+                    else:
+                        logger.info("🔧 Manual mode switch to PROCESSING")
+
+                    processor = JobProcessor(page)
+                    if not await processor.navigate_to_jobs():
+                        if not await _reauthenticate_if_needed(page, status_state):
+                            return False
+                        logger.error("Failed to navigate to Current Jobs. Reloading...")
+                        await page.reload(wait_until="domcontentloaded", timeout=config.PAGE_LOAD_TIMEOUT)
+                        continue
+
+                    await _publish_remaining_from_current_jobs(processor)
+                    summary = await process_all_available_jobs(page)
+                    logger.info(
+                        f"📊 Processing complete. Completed: {summary['completed']}, "
+                        f"Skipped: {summary['skipped']}"
+                    )
+
+                    await _return_to_claiming_loop(page)
+                    check_count = 0
+                    await asyncio.sleep(config.CHECK_INTERVAL)
+
+            except Exception as e:
+                if "closed" in str(e).lower():
+                    logger.warning("🚨 Browser closed unexpectedly. Restarting...")
+                    status_state["state"] = "error"
+                    status_state["last_error"] = "Browser closed unexpectedly."
+                    write_status(
+                        bot_running=False,
+                        state="error",
+                        page_url="",
+                        last_error=status_state["last_error"],
+                    )
+                    return False
+
+                logger.error(f"❌ Loop error: {e}")
+                status_state["state"] = "error"
+                status_state["last_error"] = str(e)
+                write_status(
+                    bot_running=True,
+                    state="error",
+                    page_url=page.url,
+                    last_error=str(e),
+                )
+                await notify_error(f"Loop error: {e}")
+                await asyncio.sleep(10)
+    finally:
+        heartbeat.cancel()
+        try:
+            await heartbeat
+        except asyncio.CancelledError:
+            pass
 
 async def main():
     _configure_file_logging()
@@ -381,7 +556,12 @@ async def main():
     mode_thread.start()
 
     control_runner = await start_control_server()
-    write_status(bot_running=False)
+    write_status(
+        bot_running=False,
+        state="starting",
+        last_error="",
+        command_status="",
+    )
 
     while not stop:
         playwright = None
@@ -391,20 +571,30 @@ async def main():
         
         try:
             logger.info("Initializing browser and logging in...")
+            write_status(bot_running=True, state="logging_in", last_error="")
             playwright, browser, context, page = await create_browser()
 
             if not await login(page):
                 logger.error("Login failed - bot cannot continue")
                 await notify_error("Login failed - retrying soon")
-                write_status(bot_running=False)
-                restart_delay = 30
+                write_status(
+                    bot_running=False,
+                    state="auth_required",
+                    page_url=page.url,
+                    last_error="Login failed or still requires sign-in.",
+                )
+                restart_delay = AUTH_RETRY_DELAY
                 continue
 
             # Start the unified 24/7 loop
             loop_success = await unified_24_7_loop(page)
             if not loop_success:
                 logger.warning("Unified loop exited. Restarting...")
-                restart_delay = 10
+                restart_delay = (
+                    AUTH_RETRY_DELAY
+                    if read_status().get("state") == "auth_required"
+                    else 10
+                )
 
         except KeyboardInterrupt:
             logger.info("Bot stopped by user (CTRL+C)")
@@ -413,6 +603,11 @@ async def main():
         except Exception as exc:
             logger.error(f"Fatal error: {exc}")
             await notify_error(f"Fatal error: {exc}")
+            write_status(
+                bot_running=False,
+                state="error",
+                last_error=str(exc),
+            )
             restart_delay = 30
         finally:
             try:
@@ -421,6 +616,13 @@ async def main():
                 if playwright is not None: await playwright.stop()
             except Exception:
                 pass
+
+            current_status = read_status()
+            write_status(
+                bot_running=False,
+                state="stopped" if stop else current_status.get("state", "stopped"),
+                last_error=current_status.get("last_error", ""),
+            )
             
             if restart_delay and not stop:
                 logger.info(f"Waiting {restart_delay} seconds before restarting...")

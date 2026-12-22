@@ -8,6 +8,7 @@ import os
 from aiohttp import web
 from loguru import logger
 
+from .commands import request_portal_refresh
 from .mode_manager import get_mode, set_mode
 from .runtime_status import read_status, tail_logs
 
@@ -64,6 +65,14 @@ async def mode_post(request: web.Request) -> web.Response:
     return web.json_response({"mode": get_mode()})
 
 
+async def refresh_post(request: web.Request) -> web.Response:
+    """Queue a portal refresh for the worker's next safe loop boundary."""
+    if not _authorized(request):
+        return web.json_response({"error": "unauthorized"}, status=401)
+    payload = request_portal_refresh()
+    return web.json_response({"accepted": True, **payload}, status=202)
+
+
 async def start_control_server() -> web.AppRunner:
     port = int(os.getenv("CONTROL_PORT", "8765"))
     app = web.Application(middlewares=[cors_middleware])
@@ -71,6 +80,7 @@ async def start_control_server() -> web.AppRunner:
     app.router.add_get("/api/status", status)
     app.router.add_get("/api/mode", mode_get)
     app.router.add_post("/api/mode", mode_post)
+    app.router.add_post("/api/refresh", refresh_post)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", port)

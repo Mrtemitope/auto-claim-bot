@@ -30,6 +30,10 @@ def read_status() -> dict:
         "word_limit": 20000,
         "page_url": "",
         "bot_running": False,
+        "state": "stopped",
+        "last_error": "",
+        "last_command": None,
+        "command_status": "",
         "updated_at": _utc_now(),
         "recent_logs": [],
     }

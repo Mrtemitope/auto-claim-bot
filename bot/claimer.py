@@ -120,6 +120,22 @@ def _url_needs_sign_in(url: str) -> bool:
     return "login" in lowered or "signin" in lowered
 
 
+async def _login_redirect_completed(page: Page) -> bool:
+    """Wait for OAuth to leave Cognito and reject false-positive logins."""
+    try:
+        await page.wait_for_url(
+            lambda url: not _url_needs_sign_in(url),
+            timeout=config.PAGE_LOAD_TIMEOUT,
+        )
+    except PlaywrightTimeout:
+        logger.warning(f" Login redirect timeout. Current URL: {page.url}")
+
+    if _url_needs_sign_in(page.url):
+        logger.error(" Login did not complete; browser is still on the sign-in page.")
+        return False
+    return True
+
+
 async def submit_login_on_page(page: Page) -> bool:
     """Complete sign-in on the current page (portal or Cognito OAuth)."""
     if not _url_needs_sign_in(page.url):
@@ -161,13 +177,8 @@ async def submit_login_on_page(page: Page) -> bool:
         if quick_signin_el:
             await quick_signin_el.click(force=True)
             await page.wait_for_timeout(2000)
-            try:
-                await page.wait_for_url(
-                    lambda url: not _url_needs_sign_in(url),
-                    timeout=config.PAGE_LOAD_TIMEOUT,
-                )
-            except PlaywrightTimeout:
-                pass
+            if not await _login_redirect_completed(page):
+                return False
             logger.success(" Quick sign-in successful!")
             return True
         
@@ -201,13 +212,8 @@ async def submit_login_on_page(page: Page) -> bool:
         await password_el.fill(config.BOT_PASSWORD, force=True)
         await submit_el.click(force=True)
 
-        try:
-            await page.wait_for_url(
-                lambda url: not _url_needs_sign_in(url),
-                timeout=config.PAGE_LOAD_TIMEOUT,
-            )
-        except PlaywrightTimeout:
-            logger.warning(f" Login redirect timeout, but continuing. Current URL: {page.url}")
+        if not await _login_redirect_completed(page):
+            return False
 
         logger.success(" Login successful!")
         return True

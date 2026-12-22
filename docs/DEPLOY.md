@@ -149,7 +149,7 @@ Open [http://localhost:3000](http://localhost:3000). The UI polls `http://127.0.
 
 ## Security
 
-- Set **`CONTROL_API_TOKEN`** in production; the dashboard sends `Authorization: Bearer …` on mode changes.
+- Set **`CONTROL_API_TOKEN`** in production; the dashboard sends `Authorization: Bearer …` for mode changes and portal refresh commands.
 - Do not commit `.env` or tokens.
 - ATMS credentials live only on the worker VM.
 
