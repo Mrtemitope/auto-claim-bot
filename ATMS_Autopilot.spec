@@ -6,7 +6,7 @@ a = Analysis(
     ['app.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[("bot/scoring/dom.js", "bot/scoring"), ("bot/scoring/guides", "bot/scoring/guides")],
     hiddenimports=[
         'loguru',
         'playwright',

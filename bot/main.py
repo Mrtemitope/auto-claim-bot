@@ -1,4 +1,5 @@
 import asyncio
+import re
 import threading
 import sys
 from pathlib import Path
@@ -22,9 +23,9 @@ from .translator.job_kind import is_scoring_job
 from .translator.job_processor import JobProcessor
 from .translator.notifier import notify_job_completed, notify_session_summary
 from .translator.qa_automation import QAAutomation
-from .translator.scoring_job import work_scoring_job
 from .translator.segment_processor import SegmentProcessor
 from .notifier import (
+    send_telegram_message,
     notify_startup, 
     notify_word_limit_reached, 
     notify_claiming_resumed
@@ -294,36 +295,48 @@ async def _work_open_job(page: Page, processor: JobProcessor, opened: dict) -> s
     """Run one open job. Scoring jobs branch; MTPE stays on the DeepL path."""
     label = str(opened.get("label") or opened.get("title") or "job")
     kind = str(opened.get("kind") or ("scoring" if is_scoring_job(label) else "mtpe"))
-    detected = await detect_editor_kind(page)
-    if detected != "unknown":
-        if kind != detected:
-            logger.info(f"Editor UI kind={detected} (list card suggested {kind}).")
-        kind = detected
+    # A scoring filename always wins: the MTPE path must never touch a scoring job.
+    if kind != "scoring" and (is_scoring_job(label) or await detect_editor_kind(page) == "scoring"):
+        kind = "scoring"
     logger.info(f"Processing job: {label} | kind={kind}")
 
     if kind == "scoring":
-        try:
-            outcome = await work_scoring_job(page, processor, opened)
-            await notify_job_completed(
-                f"[scoring] {label}",
-                int(opened.get("segments_found") or 0),
-                outcome == "completed",
-                outcome,
-            )
-            return outcome
-        except Exception as exc:
-            logger.error(f"Scoring job failed: {label}: {exc}")
-            await notify_error(f"Scoring job failed: {label}: {exc}")
-            await processor.return_to_jobs()
-            await notify_job_completed(
-                f"[scoring] {label}",
-                int(opened.get("segments_found") or 0),
-                False,
-                "skipped",
-            )
-            return "skipped"
+        await _prepare_scoring_job(page, label)
+        await processor.return_to_jobs()
+        return "skipped"
 
     return await _work_mtpe_job(page, processor, opened, label)
+
+
+_scoring_seen: set[str] = set()
+
+
+async def _prepare_scoring_job(page: Page, label: str) -> None:
+    """Optionally draft a review sheet. Scoring jobs are never edited or completed here."""
+    match = re.search(r"/job/(\d+)", page.url or "")
+    job_id = match.group(1) if match else ""
+    if (job_id or label) in _scoring_seen:
+        return
+    _scoring_seen.add(job_id or label)
+    if not (config.SCORING_AUTO_DRAFT and job_id):
+        logger.info(f"Leaving scoring job {label} for review: python -m bot.scoring snapshot {job_id}")
+        return
+    try:
+        from .scoring.editor import Editor
+        from .scoring.store import JobStore
+        from .scoring.workflow import make_draft, take_snapshot
+
+        store = JobStore(job_id)
+        if store.sheet_path.exists():
+            return
+        snap = store.snapshot()
+        if not (snap and snap.complete):
+            snap = await take_snapshot(Editor(page), store)
+        await make_draft(store, snap)
+        await send_telegram_message(f"Scoring draft ready for review: {label}\n{store.sheet_path}", use_html=False)
+    except Exception as exc:
+        logger.error(f"Scoring draft failed: {label}: {exc}")
+        await notify_error(f"Scoring draft failed: {label}: {exc}")
 
 
 async def _work_mtpe_job(

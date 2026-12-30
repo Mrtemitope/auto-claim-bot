@@ -7,3 +7,4 @@ apscheduler==3.10.4
 deepl
 groq
 aiohttp==3.10.11
+openpyxl==3.1.5

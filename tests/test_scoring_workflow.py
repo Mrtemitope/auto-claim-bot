@@ -1,0 +1,220 @@
+"""Checks for the review-first scoring workflow."""
+
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from openpyxl import load_workbook
+
+from bot.scoring.editor import Editor, EditorError
+from bot.scoring.model import Finding, LoggedError, Proposal, Segment, Snapshot, Term
+from bot.scoring.recover import load_originals, resolve_original
+from bot.scoring.scorer import draft
+from bot.scoring.sheet import read_sheet, write_sheet
+from bot.scoring.store import JobStore
+from bot.scoring.taxonomy import citations, detect_profile
+from bot.scoring.validate import build_comment, check_proposal, check_repeats
+from bot.scoring.workflow import apply_all, apply_one, take_snapshot
+
+WHY = "The target says dog instead of cat, which misleads the reader."
+
+
+def seg(n=1, **kw):
+    base = dict(seq=n, source="猫がいます", current="有狗", original="有狗", inspected=True)
+    return Segment(**{**base, **kw})
+
+
+def finding(**kw):
+    return Finding(**{**dict(issue_type="Mistranslation", severity="Major", span="猫", why=WHY, fix="猫", wrong="狗"), **kw})
+
+
+def prop(n=1, **kw):
+    return Proposal(n, [finding(**kw)], "有猫")
+
+
+def snap(*segs):
+    return Snapshot("123", total=len(segs), created="t0", complete=True, segments=list(segs))
+
+
+class StoreCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = JobStore("123", Path(tmp.name))
+
+
+class Rules(unittest.TestCase):
+    def test_comment_format(self):
+        self.assertEqual(build_comment(finding()), f'Span: "猫" | Why: {WHY} | Fix: 猫')
+        c = build_comment(finding(repeat_of=4, hallucination=True, rule="ZH-4.3"))
+        self.assertTrue(c.startswith('Repeated error - Span: "猫" | Why: As in segment 4: Hallucination.'))
+        self.assertIn("(zh-CN Appendix 4.3 Punctuation)", c)
+
+    def test_hard_rules(self):
+        self.assertEqual(check_proposal(prop(), seg()), [])
+        self.assertTrue(check_proposal(prop(), seg(locked=True)))
+        self.assertTrue(check_proposal(prop(severity="None"), seg()))
+        self.assertTrue(check_proposal(prop(span="犬"), seg()))
+        self.assertTrue(check_proposal(Proposal(1, [finding(fix="狗")], "有狗"), seg()))
+        self.assertTrue(check_proposal(Proposal(1, [], "有猫"), seg()))
+        self.assertTrue(check_proposal(Proposal(1, [finding(fix="ねこ")], "有ねこ"), seg()))
+        self.assertTrue(check_proposal(prop(issue_type="Inconsistent with termbase", severity="Minor"), seg()))
+        tb = seg(terms=[Term("猫", "猫", "TB*")])
+        self.assertEqual(check_proposal(prop(issue_type="Inconsistent with termbase", severity="Minor"), tb), [])
+        self.assertTrue(check_proposal(prop(issue_type="Unidiomatic style"), seg(), "LMTPE"))
+
+    def test_repeats_must_match(self):
+        self.assertEqual(check_repeats([prop(1), prop(2, repeat_of=1)]), [])
+        self.assertTrue(check_repeats([prop(1), prop(2, repeat_of=1, severity="Minor")]))
+
+    def test_guides(self):
+        self.assertIn("LV-3", citations())
+        self.assertEqual(detect_profile(["Strings Core Style Guide"]), "FMTPE")
+
+    def test_recover_original(self):
+        tm = {"source": "猫がいます", "target": "有狗", "score": 101, "name": "LLM Output TM - x"}
+        s = seg(current="有猫", previous="有猫", tm_matches=[tm], errors=[LoggedError("Mistranslation", "Major")])
+        resolve_original(s)
+        self.assertEqual((s.original, s.origin), ("有狗", "LLM Output TM"))
+        s.tm_matches = []
+        resolve_original(s)
+        self.assertTrue(s.origin_warning)
+
+
+class FakeModel:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    async def ask(self, system, user):
+        self.calls.append(system)
+        if "\"links\"" in system:
+            return {"links": []}
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+GOOD = {"errors": [{"issue_type": "mistranslation", "severity": "major", "span": "猫", "wrong": "狗",
+                    "why": WHY, "fix": "猫"}], "revised_target": "有猫"}
+BAD = {"errors": [{**GOOD["errors"][0], "severity": "None"}], "revised_target": "有猫"}
+
+
+class Drafting(StoreCase):
+    def test_retry_second_pass_and_repeats(self):
+        first, second = FakeModel([BAD, GOOD]), FakeModel([GOOD])
+        out = asyncio.run(draft(self.store, snap(seg(1), seg(2), seg(3, locked=True)), first, second))
+        self.assertEqual([p.seq for p in out], [1, 2])
+        self.assertEqual(len(first.calls), 3)
+        self.assertEqual(len(second.calls), 2)
+        self.assertEqual(out[1].findings[0].repeat_of, 1)
+
+    def test_invalid_output_is_flagged(self):
+        out = asyncio.run(draft(self.store, snap(seg()), FakeModel([BAD])))
+        self.assertEqual(out[0].findings, [])
+        self.assertTrue(out[0].flags[0].startswith("NOT SCORED"))
+
+    def test_disagreement_is_flagged(self):
+        out = asyncio.run(draft(self.store, snap(seg()), FakeModel([GOOD]), FakeModel([{"errors": []}])))
+        self.assertIn("disagreed", out[0].flags[0])
+
+
+class Sheet(StoreCase):
+    def edit(self, **cells):
+        wb = load_workbook(self.store.sheet_path)
+        ws = wb["Review"]
+        head = [c.value for c in ws[1]]
+        for k, v in cells.items():
+            ws.cell(2, head.index(k) + 1).value = v
+        wb.save(self.store.sheet_path)
+
+    def test_round_trip(self):
+        s, d = snap(seg()), [prop()]
+        write_sheet(self.store.sheet_path, s, d)
+        self.assertEqual(read_sheet(self.store.sheet_path, s, d)[0], [])
+        self.assertEqual(len(read_sheet(self.store.sheet_path, s, d, True)[0]), 1)
+        self.edit(Decision="approve")
+        ok, problems, _ = read_sheet(self.store.sheet_path, s, d)
+        self.assertEqual((ok, problems), (d, []))
+        self.edit(Severity="None")
+        ok, problems, _ = read_sheet(self.store.sheet_path, s, d)
+        self.assertEqual(ok, [])
+        self.assertTrue(problems)
+
+    def test_originals_file(self):
+        s = snap(seg())
+        f = Path(self.store.dir.parent) / "o.csv"
+        f.write_text("Segment #,Source,Target\n1,猫がいます,有鸟\n", encoding="utf-8")
+        self.assertEqual(load_originals(f, s), 1)
+        self.assertEqual(s.segments[0].original, "有鸟")
+
+
+def row(n, **kw):
+    return {"n": n, "src": f"猫{n}", "orig": f"狗{n}", "tgt": f"狗{n}", "ok": True, "errs": [], **kw}
+
+
+OLD = {"t": "Addition", "s": "Critical", "note": "old note"}
+ROWS = [row(1, locked=True), row(2, locked=True, errs=[OLD]), row(3, tgt="坏3", errs=[OLD], tb=["猫", "猫"], note="be brief"),
+        row(4, rep="repetition"), row(5), row(6)]
+
+
+class Browser(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from playwright.async_api import async_playwright
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = JobStore("123", Path(tmp.name))
+        self.pw = await async_playwright().start()
+        try:
+            self.browser = await self.pw.chromium.launch(executable_path=os.getenv("TEST_CHROME") or None)
+        except Exception as exc:
+            await self.pw.stop()
+            self.skipTest(f"no browser: {exc}")
+        page = await self.browser.new_page()
+        html = (Path(__file__).parent / "mock_editor.html").read_text(encoding="utf-8")
+        html = html.replace("<script>", f"<script>window.SEGMENTS={json.dumps(ROWS)};</script><script>")
+        await page.route("**/*", lambda r: r.fulfill(content_type="text/html", body=html) if "/job/" in r.request.url else r.abort())
+        await page.goto("https://editor.test/job/123")
+        self.page, self.ed = page, Editor(page, settle_ms=10, wait_ms=3000)
+
+    async def asyncTearDown(self):
+        await self.browser.close()
+        await self.pw.stop()
+
+    async def test_snapshot_apply_verify(self):
+        s = await take_snapshot(self.ed, self.store)
+        self.assertTrue(s.complete, s.warnings)
+        self.assertEqual(s.warnings, [])
+        self.assertEqual(await self.page.evaluate("writes"), 0)
+        by = s.by_seq()
+        self.assertFalse(by[1].inspected)
+        self.assertEqual(by[2].errors, [LoggedError("Addition", "Critical", "old note")])
+        self.assertEqual((by[3].original, by[3].current, by[3].context), ("狗3", "坏3", "Note: be brief"))
+        self.assertEqual(by[3].terms[0].priority, "TB*")
+
+        props = [Proposal(2, [], "狗2"), prop(3, wrong="狗"), prop(4, repeat_of=3)]
+        props[1].revised, props[2].revised = "猫3", "猫4"
+        res = await apply_all(self.ed, self.store, s, props)
+        self.assertEqual(res["applied"], [2, 3, 4], res)
+        live = await self.page.evaluate("SEGMENTS")
+        self.assertEqual(live[1]["errs"], [])
+        self.assertEqual(live[2]["tgt"], "猫3")
+        self.assertTrue(live[3]["errs"][0]["note"].startswith("Repeated error"))
+        self.assertEqual(live[3]["rep"], "repetition_exception")
+        self.assertEqual((await apply_all(self.ed, self.store, s, props))["already applied"], [2, 3, 4])
+
+        await self.page.evaluate("SEGMENTS[4].tgt='手动'")
+        with self.assertRaises(EditorError):
+            await apply_one(self.ed, self.store, by[5], prop(5))
+
+
+class MainLoop(unittest.IsolatedAsyncioTestCase):
+    async def test_scoring_job_never_reaches_mtpe(self):
+        from bot import main
+        page, proc = MagicMock(url="https://x/job/9"), MagicMock(return_to_jobs=AsyncMock())
+        with patch.object(main, "detect_editor_kind", AsyncMock(return_value="mtpe")), \
+                patch.object(main, "_work_mtpe_job", AsyncMock()) as mtpe:
+            out = await main._work_open_job(page, proc, {"label": "audit_x.xlf", "kind": "mtpe"})
+        self.assertEqual(out, "skipped")
+        mtpe.assert_not_awaited()
