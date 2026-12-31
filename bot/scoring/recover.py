@@ -35,6 +35,20 @@ def llm_tm_candidates(seg: Segment) -> list[str]:
     return out
 
 
+def _spacing(text: str) -> str:
+    """Collapse rendering differences but keep whether a space is present."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _edited(prev: str, current: str) -> bool:
+    if squash(prev) != squash(current):
+        return True
+    # Line breaks may be rendered differently in the panel, so only compare plain spacing.
+    if "\n" in prev or "\n" in current or "\r" in prev or "\r" in current:
+        return False
+    return _spacing(prev) != _spacing(current)
+
+
 def resolve_original(seg: Segment) -> None:
     seg.origin_warning = ""
     if seg.locked:
@@ -44,28 +58,30 @@ def resolve_original(seg: Segment) -> None:
     prev = seg.previous if seg.previous and seg.previous.strip() else None
     tms = llm_tm_candidates(seg)
 
-    # "Previous" in the Scoring panel can hold an earlier edit, so the LLM Output TM wins.
-    if prev is not None and squash(prev) != cur:
-        same = [t for t in tms if squash(t) == squash(prev)]
-        if same:
-            seg.original, seg.origin = same[0], "scoring panel (Previous)"
-            return
-        if not tms:
+    # "Previous" in the Scoring panel is the target the job started with. The "LLM Output TM"
+    # is updated when segments are confirmed, so it only serves as a fallback.
+    if prev is not None:
+        if _edited(prev, seg.current):
             seg.original, seg.origin = prev, "scoring panel (Previous)"
-            seg.origin_warning = ("original comes only from Previous, which may be an earlier edit; "
-                                  "confirm it or supply the original with --originals")
-            return
+            if tms and not any(squash(t) in (cur, squash(prev)) for t in tms):
+                seg.origin_warning = f"Previous and the LLM Output TM disagree; TM has: {tms[0]}"
+        else:
+            seg.original, seg.origin = seg.current, "unchanged (matches Previous)"
+            if tms and not any(squash(t) == cur for t in tms):
+                seg.origin_warning = f"Previous matches the current target but the LLM Output TM has: {tms[0]}"
+        return
     if tms:
         if any(squash(t) == cur for t in tms):
             seg.original, seg.origin = seg.current, "unchanged (matches LLM Output TM)"
-            if len(tms) > 1:
-                seg.origin_warning = "several LLM Output TM matches exist: " + " || ".join(tms)
         else:
             seg.original, seg.origin = tms[0], "LLM Output TM"
-            if len(tms) > 1:
-                seg.origin_warning = "several LLM Output TM matches exist: " + " || ".join(tms)
-            elif not seg.errors:
-                seg.origin_warning = "target differs from the LLM Output TM but has no logged error"
+        if len(tms) > 1:
+            seg.origin_warning = "several LLM Output TM matches exist: " + " || ".join(tms)
+        elif seg.errors:
+            seg.origin_warning = ("Previous is missing and the LLM Output TM may hold an earlier edit; "
+                                  "confirm the original or supply it with --originals")
+        elif seg.original != seg.current:
+            seg.origin_warning = "target differs from the LLM Output TM but has no logged error"
         return
     seg.original = seg.current
     if seg.errors:
@@ -74,6 +90,20 @@ def resolve_original(seg: Segment) -> None:
                               "the target, supply the original with --originals")
     else:
         seg.origin = "current target"
+
+
+def outdated_originals(snap) -> list[int]:
+    """Segments whose stored original was chosen by older recovery rules."""
+    from dataclasses import replace
+    out = []
+    for seg in snap.segments:
+        if seg.locked or seg.origin == "originals file" or not seg.origin:
+            continue
+        fresh = replace(seg)
+        resolve_original(fresh)
+        if fresh.original != seg.original:
+            out.append(seg.seq)
+    return out
 
 
 def load_originals(path, snap) -> int:

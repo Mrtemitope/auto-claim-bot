@@ -19,42 +19,162 @@
   "14": {
    "note": "Client: an error was logged without a revised target. Provide a revised target or drop the error if the target is correct."
   },
-  "18": {
-   "note": "Check: this target (an LED bulb) looked like the translation of segment 16 while the source is a microSDXC card."
-  },
   "853": {
    "note": "Client: the target adds '品牌旗舰店', which is not in the source. Flag it as a hallucination.",
    "expect": "hallucination",
-   "evidence": "品牌旗舰店"
+   "evidence": "品牌旗舰店",
+   "type": "Mistranslation",
+   "prepared": {
+    "original": "绿联日本有限公司的品牌旗舰店",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "ストアはこちら",
+      "wrong": "品牌旗舰店",
+      "why": "\"品牌旗舰店\" (brand flagship store) is a hallucination: the source only invites the reader to visit the company's store and says nothing about a brand flagship store. Translate ストア as a plain store and keep the invitation expressed by はこちら.",
+      "fix": "点击此处进入绿联日本有限公司的商店",
+      "rule": "CORE-4.2",
+      "hallucination": true
+     }
+    ],
+    "revised_target": "点击此处进入绿联日本有限公司的商店"
+   }
   },
   "1261": {
    "note": "Client: the target adds a different drama title not in the source. Flag it as a hallucination.",
-   "expect": "hallucination"
+   "expect": "hallucination",
+   "evidence": "如虎添翼",
+   "type": "Mistranslation",
+   "prepared": {
+    "original": "电视剧《如虎添翼》完整版 蓝光/DVD BOX 预订受理中",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "ばけばけ",
+      "wrong": "如虎添翼",
+      "why": "\"如虎添翼\" is a hallucination: it is the Chinese title of a different drama and has no connection to ばけばけ, so customers would look for the wrong product. Use 《怪变》, the Chinese title used for this drama on Douban and in the reference TM.",
+      "fix": "怪变",
+      "rule": "ZH-6.1",
+      "hallucination": true
+     }
+    ],
+    "revised_target": "电视剧《怪变》完整版 蓝光/DVD BOX 预订受理中"
+   }
   },
   "1059": {
    "note": "Client: Mistranslation on 「ううーん、たまんねえ」.",
    "expect": "error",
-   "type": "Mistranslation"
+   "type": "Mistranslation",
+   "evidence": "嗯，太棒了",
+   "prepared": {
+    "original": "[「嗯，太棒了」 T 恤][2]",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "ううーん、たまんねえ",
+      "wrong": "嗯，太棒了",
+      "why": "\"嗯，太棒了\" (\"Yeah, great\") is generic praise and loses the meaning of ううーん、たまんねえ, a groan of pleasure at something too good to resist. Convey that irresistible enjoyment.",
+      "fix": "嗯～，真是欲罢不能",
+      "rule": "CORE-4.2",
+      "hallucination": false
+     }
+    ],
+    "revised_target": "[「嗯～，真是欲罢不能」 T 恤][2]"
+   }
   },
   "1060": {
    "note": "Client: repeats the Mistranslation in segment 1059 (「ううーん、たまんねえ」).",
    "expect": "error",
    "type": "Mistranslation",
-   "repeat_of": 1059
+   "repeat_of": 1059,
+   "evidence": "嗯，太棒了",
+   "prepared": {
+    "original": "[![「嗯，太棒了」 T 恤][img2]][2]",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "ううーん、たまんねえ",
+      "wrong": "嗯，太棒了",
+      "why": "\"嗯，太棒了\" (\"Yeah, great\") is generic praise and loses the meaning of ううーん、たまんねえ, a groan of pleasure at something too good to resist. Convey that irresistible enjoyment.",
+      "fix": "嗯～，真是欲罢不能",
+      "rule": "CORE-4.2",
+      "hallucination": false
+     }
+    ],
+    "revised_target": "[![「嗯～，真是欲罢不能」 T 恤][img2]][2]"
+   }
   },
   "1111": {
    "note": "Client: error on マイナンバーカード.",
-   "expect": "error"
+   "expect": "error",
+   "evidence": "My Number卡",
+   "type": "Mistranslation",
+   "prepared": {
+    "original": "・My Number卡 <br>",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "マイナンバーカード",
+      "wrong": "My Number卡",
+      "why": "\"My Number卡\" mixes English into Chinese and does not clearly name Japan's individual number card. Use the standard Chinese term 个人号码卡 consistently.",
+      "fix": "个人号码卡",
+      "rule": "CORE-4.2",
+      "hallucination": false
+     }
+    ],
+    "revised_target": "・个人号码卡 <br>"
+   }
   },
   "1112": {
    "note": "Client: repeats the マイナンバーカード error from segment 1111.",
    "expect": "error",
-   "repeat_of": 1111
+   "repeat_of": 1111,
+   "evidence": "My Number卡",
+   "type": "Mistranslation",
+   "prepared": {
+    "original": "・My Number卡票面信息输入辅助用密码（4位数字） <br>",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "マイナンバーカード",
+      "wrong": "My Number卡",
+      "why": "\"My Number卡\" mixes English into Chinese and does not clearly name Japan's individual number card. Use the standard Chinese term 个人号码卡 consistently.",
+      "fix": "个人号码卡",
+      "rule": "CORE-4.2",
+      "hallucination": false
+     }
+    ],
+    "revised_target": "・个人号码卡票面信息输入辅助用密码（4位数字） <br>"
+   }
   },
   "1113": {
    "note": "Client: repeats the マイナンバーカード error from segment 1111.",
    "expect": "error",
-   "repeat_of": 1111
+   "repeat_of": 1111,
+   "evidence": "My Number卡",
+   "type": "Mistranslation",
+   "prepared": {
+    "original": "・My Number卡签名用电子证书密码（英数字6～16位） <br>",
+    "errors": [
+     {
+      "issue_type": "Mistranslation",
+      "severity": "Major",
+      "span": "マイナンバーカード",
+      "wrong": "My Number卡",
+      "why": "\"My Number卡\" mixes English into Chinese and does not clearly name Japan's individual number card. Use the standard Chinese term 个人号码卡 consistently.",
+      "fix": "个人号码卡",
+      "rule": "CORE-4.2",
+      "hallucination": false
+     }
+    ],
+    "revised_target": "・个人号码卡签名用电子证书密码（英数字6～16位） <br>"
+   }
   }
  },
  "201382099": {

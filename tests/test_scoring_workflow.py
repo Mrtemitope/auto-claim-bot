@@ -12,8 +12,8 @@ from openpyxl import load_workbook
 
 from bot.scoring.editor import Editor, EditorError
 from bot.scoring.model import Finding, LoggedError, Proposal, Segment, Snapshot, Term
-from bot.scoring.recover import load_originals, resolve_original
-from bot.scoring.scorer import check_name_consistency, locked_examples, draft, to_proposal
+from bot.scoring.recover import load_originals, outdated_originals, resolve_original
+from bot.scoring.scorer import check_name_consistency, confirmed_corrections, load_feedback, locked_examples, draft, to_proposal
 from bot.scoring.sheet import read_sheet, write_sheet
 from bot.scoring.store import JobStore
 from bot.scoring.taxonomy import citations, detect_profile
@@ -82,16 +82,22 @@ class Rules(unittest.TestCase):
         self.assertEqual(detect_profile(["Strings Core Style Guide"]), "FMTPE")
 
     def test_recover_original(self):
-        tm = {"source": "猫がいます", "target": "有狗", "score": 101, "name": "LLM Output TM - x"}
-        s = seg(current="有猫", previous="有猫", tm_matches=[tm], errors=[LoggedError("Mistranslation", "Major")])
+        tm = {"source": "猫がいます", "target": "有猫", "score": 101, "name": "LLM Output TM - x"}
+        err = [LoggedError("Mistranslation", "Major")]
+        s = seg(current="有猫", previous="有狗", tm_matches=[tm], errors=err)  # the TM took the edit
         resolve_original(s)
-        self.assertEqual((s.original, s.origin), ("有狗", "LLM Output TM"))
-        s.current, s.previous = "有狗", "有猫"  # Previous holds an earlier edit
+        self.assertEqual((s.original, s.origin, s.origin_warning), ("有狗", "scoring panel (Previous)", ""))
+        s.previous = "有 猫"
         resolve_original(s)
-        self.assertEqual((s.original, s.origin_warning), ("有狗", ""))
-        s.tm_matches = []
+        self.assertEqual(s.original, "有 猫")
+        s.previous = "有猫 "
+        resolve_original(s)
+        self.assertEqual(s.original, "有猫")
+        s.previous = None
         resolve_original(s)
         self.assertTrue(s.origin_warning)
+        stale = seg(current="有猫", previous="有狗", original="有猫", origin="unchanged (matches LLM Output TM)")
+        self.assertEqual(outdated_originals(snap(stale, s)), [1])
 
 
 class FakeModel:
@@ -152,6 +158,32 @@ class Drafting(StoreCase):
         self.assertNotIn("CORE-4.2", f.why)
         ref = seg(4, source="## クーポンコード：A", current="## 促销优惠码：A", locked=True)
         self.assertEqual(len(locked_examples(seg(source="クーポンコード：B"), [ref, seg(5, locked=True)])), 1)
+
+    def test_prepared_client_answers(self):
+        fb = {k: v for k, v in load_feedback("201382093").items() if "prepared" in v}
+        self.assertEqual(len(fb), 7)
+        segs = [seg(int(k), source=v["prepared"]["errors"][0]["span"], original=v["prepared"]["original"])
+                for k, v in fb.items()]
+        later = seg(1116, source="マイナンバーカード", original="My Number卡")
+        self.assertEqual(confirmed_corrections(later, fb)[0]["fix"], "个人号码卡")
+        answer = {"errors": [{"issue_type": "Untranslated", "severity": "Minor", "span": "マイナンバーカード",
+                              "wrong": "My Number卡", "why": WHY, "fix": "个人编号卡"}], "revised_target": "个人编号卡"}
+        model = FakeModel([answer])
+        with patch("bot.scoring.scorer.load_feedback", return_value=fb):
+            out = asyncio.run(draft(self.store, snap(*segs, later), model))
+        self.assertEqual(len(model.calls), 2)
+        self.assertEqual(check_repeats(out), [])
+        by = {p.seq: p for p in out}
+        for p in out:
+            self.assertEqual(p.flags, [], p.seq)
+        self.assertEqual((by[1116].revised, by[1116].findings[0].repeat_of), ("个人号码卡", 1111))
+        self.assertIn("hallucination", build_comment(by[853].findings[0]))
+
+    def test_client_expectation_is_retried(self):
+        model = FakeModel([{"errors": []}, GOOD])
+        with patch("bot.scoring.scorer.load_feedback", return_value={"1": {"note": "x", "expect": "error"}}):
+            out = asyncio.run(draft(self.store, snap(seg()), model))
+        self.assertEqual(len(out[0].findings), 1)
 
     def test_disagreement_is_flagged(self):
         out = asyncio.run(draft(self.store, snap(seg()), FakeModel([GOOD]), FakeModel([{"errors": []}])))

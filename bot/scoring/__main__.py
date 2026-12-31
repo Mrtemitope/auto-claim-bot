@@ -15,7 +15,7 @@ from loguru import logger
 from .. import config
 from .editor import Editor, EditorError
 from .llm import ModelUnavailable
-from .recover import load_originals, resolve_original
+from .recover import load_originals, outdated_originals, resolve_original
 from .sheet import read_sheet
 from .store import JobStore
 from .workflow import apply_all, job_id_from, make_draft, take_snapshot
@@ -111,6 +111,10 @@ def _review(a, store: JobStore):
     snap, drafted = _need_snapshot(store), store.draft()
     if drafted is None:
         raise Stop(f"No draft yet. Run: python -m bot.scoring draft {store.job_id}")
+    old = outdated_originals(snap)
+    if old:
+        raise Stop(f"This draft used outdated original targets (segments {', '.join(map(str, old[:10]))}). "
+                   f"Run: python -m bot.scoring draft {store.job_id} --replace")
     approved, problems, counts = read_sheet(Path(a.sheet) if a.sheet else store.sheet_path, snap, drafted, a.approve_clean)
     print(f"{counts['approved']} approved, {counts['rejected']} rejected, {counts['undecided']} undecided")
     for m in problems:

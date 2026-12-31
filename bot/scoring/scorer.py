@@ -45,12 +45,15 @@ _RULES = """Output rules:
 - Never write citation ids such as CORE-4.4 inside "why".
 - Currency: an amount written with the Chinese currency word (1,000 日元) is acceptable. Do not convert it to ¥.
 - Characters that are valid Simplified Chinese words (for example 女子) are not Untranslated just because Japanese uses them too.
+- client_feedback is binding. When it confirms an error, record that error with the category it names, even if a termbase entry seems to support the wrong text.
+- confirmed_corrections lists errors the client confirmed elsewhere in this job. If this target has the same wrong text for the same source, record it with the same category, severity, span, wrong text and fix.
 - Locked segments are reference context. When a locked segment (nearby or in similar_locked_segments) renders the same source wording the same way, treat that rendering as accepted and do not flag it, unless a fitting TB* term or a context note requires otherwise.
 
 Japanese names and leftover kana:
 - Personal names: if kana in a person's name stays in the target, log Untranslated, Minor, rule ZH-6.1. Render the kana with Chinese characters matching the sound, or use the TB entry. Log one error per separate name. Reuse the rendering from surrounding segments when the same name appears there.
 - If the whole segment is untranslated, log a single Untranslated error covering it.
 - An existing Chinese rendering of a name is acceptable when it plausibly matches the sound (for example 伊东 for イトー). Do not swap it for another plausible spelling unless a TB entry or a well-established official form requires it.
+- Titles of books, films and dramas: use the established Chinese title. Never leave the title in kana when correcting it.
 - Brands, shops and companies in kana: use the TB entry or an official mainland China name you are sure of. If neither exists, do not invent Chinese characters and do not log an error; mention the brand in "uncertain"."""
 
 
@@ -99,7 +102,17 @@ def locked_examples(seg: Segment, locked: list[Segment], limit: int = 3) -> list
     return [{"source": n.source[:200], "target": n.current[:200]} for _, n in scored[:limit]]
 
 
-def segment_prompt(seg: Segment, neighbors: list[Segment], fb: dict | None, examples=None) -> str:
+def confirmed_corrections(seg: Segment, feedback: dict) -> list[dict]:
+    """Client-confirmed corrections from other segments that also apply here."""
+    out = []
+    for key, fb in feedback.items():
+        for e in (fb.get("prepared") or {}).get("errors", []):
+            if int(key) != seg.seq and e["span"] in seg.source and e["wrong"] in seg.original and e not in out:
+                out.append(e)
+    return out
+
+
+def segment_prompt(seg: Segment, neighbors: list[Segment], fb: dict | None, examples=None, known=None) -> str:
     data = {
         "segment": seg.seq,
         "source": seg.source,
@@ -115,8 +128,12 @@ def segment_prompt(seg: Segment, neighbors: list[Segment], fb: dict | None, exam
     }
     if examples:
         data["similar_locked_segments"] = examples
+    if known:
+        data["confirmed_corrections"] = known
     if fb:
         data["client_feedback"] = fb["note"]
+        if fb.get("type"):
+            data["client_issue_type"] = fb["type"]
     return json.dumps(data, ensure_ascii=False, indent=1)
 
 
@@ -163,18 +180,39 @@ def to_proposal(seq: int, seg: Segment, data: dict) -> Proposal:
     return p
 
 
-async def _ask_valid(model, system: str, user: str, seg: Segment, profile: str) -> Proposal:
-    prompt, last = user, "no reply"
+def unmet(p: Proposal, seg: Segment, fb: dict | None) -> list[str]:
+    """Ways a proposal ignores an error the client confirmed."""
+    if not fb or fb.get("expect") not in ("error", "hallucination"):
+        return []
+    if fb.get("evidence") and fb["evidence"] not in seg.original:
+        return []
+    if not p.findings:
+        return ["client_feedback confirms an error in this segment; record it"]
+    out = []
+    if fb["expect"] == "hallucination" and not any(f.hallucination for f in p.findings):
+        out.append("client_feedback requires hallucination: true on the confirmed error")
+    if fb.get("type") and fb["type"] not in {f.issue_type for f in p.findings}:
+        out.append(f"client_feedback requires issue_type {fb['type']}")
+    return out
+
+
+async def _ask_valid(model, system: str, user: str, seg: Segment, profile: str, fb: dict | None = None) -> Proposal:
+    prompt, last, fallback = user, "no reply", None
     for _ in range(3):
         try:
             p = to_proposal(seg.seq, seg, await model.ask(system, prompt))
             problems = check_proposal(p, seg, profile)
             if not problems:
-                return p
+                fallback = p
+                problems = unmet(p, seg, fb)
+                if not problems:
+                    return p
             last = "; ".join(problems)
         except ModelError as exc:
             last = str(exc)
         prompt = f"{user}\n\nYour previous answer was rejected: {last}. Answer again and fix this."
+    if fallback is not None:
+        return fallback  # check_feedback flags it for the reviewer
     raise ModelError(last)
 
 
@@ -187,10 +225,10 @@ def _signature(p: Proposal):
     return sorted((f.issue_type, f.severity) for f in p.findings)
 
 
-async def score_one(model, checker, seg: Segment, neighbors, fb, profile: str, examples=None) -> Proposal:
-    user = segment_prompt(seg, neighbors, fb, examples)
+async def score_one(model, checker, seg: Segment, neighbors, fb, profile: str, examples=None, known=None) -> Proposal:
+    user = segment_prompt(seg, neighbors, fb, examples, known)
     try:
-        first = await _ask_valid(model, system_prompt(profile, FIRST), user, seg, profile)
+        first = await _ask_valid(model, system_prompt(profile, FIRST), user, seg, profile, fb)
     except ModelError as exc:
         return Proposal(seg.seq, revised=seg.original, flags=[f"NOT SCORED: {exc}"])
     if not (first.findings or first.flags or fb or suspicions(seg) or seg.errors):
@@ -199,7 +237,7 @@ async def score_one(model, checker, seg: Segment, neighbors, fb, profile: str, e
                            "revised_target": first.revised if first.findings else ""}, ensure_ascii=False)
     try:
         final = await _ask_valid(checker, system_prompt(profile, SECOND),
-                                 f"{user}\n\nColleague's proposal:\n{proposal}", seg, profile)
+                                 f"{user}\n\nColleague's proposal:\n{proposal}", seg, profile, fb)
     except ModelError as exc:
         first.flags.append(f"second review failed: {exc}")
         return first
@@ -227,6 +265,21 @@ def link(f: Finding, first_seq: int, first: Finding) -> None:
     f.repeat_of = first.repeat_of or first_seq
     f.issue_type, f.severity = first.issue_type, first.severity
     f.hallucination = f.hallucination or first.hallucination
+    f.rule = first.rule
+
+
+def align_fix(p: Proposal, f: Finding, first_seq: int, first: Finding) -> None:
+    """Give a repeat of the same mistake the same correction."""
+    if not (_norm(f.span) == _norm(first.span) and _norm(f.wrong) and _norm(f.wrong) == _norm(first.wrong)):
+        return
+    if _norm(f.fix) == _norm(first.fix):
+        return
+    others = [g for g in p.findings if g is not f]
+    if f.fix and p.revised.count(f.fix) == 1 and not any(f.fix in g.fix or g.fix in f.fix for g in others):
+        p.revised = p.revised.replace(f.fix, first.fix)
+        f.fix, f.why, f.kana_exception = first.fix, first.why, first.kana_exception
+    else:
+        p.flags.append(f"fix differs from segment {first_seq} ('{first.fix}')")
 
 
 LINK_SYSTEM = """You group repeated translation errors. Two errors are repeats only when the same source
@@ -239,14 +292,19 @@ async def link_repeats(model, proposals: list[Proposal], feedback: dict) -> None
     ids = {f"{s}.{i}": (s, f) for s, i, f in items}
     by_seq = {p.seq: p for p in proposals}
     pending: list[str] = []
+    fixed = {int(k) for k, fb in feedback.items() if fb.get("prepared")}
     for n, (seq, i, f) in enumerate(items):
         f.repeat_of = None
+        if seq in fixed:
+            continue
         for s0, i0, g in items[:n]:
             if s0 == seq or not _overlap(f.span, g.span):
                 continue
-            exact = _norm(f.span) == _norm(g.span) and _norm(f.wrong) == _norm(g.wrong) and f.issue_type == g.issue_type
+            exact = _norm(f.span) == _norm(g.span) and _norm(f.wrong) == _norm(g.wrong) \
+                and (f.issue_type == g.issue_type or s0 in fixed)
             if exact:
                 link(f, s0, g)
+                align_fix(by_seq[seq], f, s0, g)
                 break
             if f"{seq}.{i}" not in pending:
                 pending += [x for x in (f"{s0}.{i0}", f"{seq}.{i}") if x not in pending]
@@ -260,6 +318,7 @@ async def link_repeats(model, proposals: list[Proposal], feedback: dict) -> None
         g, f = pairs[0]
         link(f, earlier.seq, g)
         f.repeat_of = earlier.seq
+        align_fix(later, f, earlier.seq, g)
 
     if not any(ids[k][1].repeat_of is None for k in pending):
         return
@@ -277,11 +336,12 @@ async def link_repeats(model, proposals: list[Proposal], feedback: dict) -> None
         links = [l for l in links if l.get("id") in ids and l.get("same_as") in ids]
         for l in sorted(links, key=lambda l: ids[l["id"]][0]):
             (seq, f), (s0, g) = ids[l["id"]], ids[l["same_as"]]
-            if s0 < seq and f.repeat_of is None:
+            if s0 < seq and f.repeat_of is None and seq not in fixed:
                 if f.severity != g.severity or f.issue_type != g.issue_type:
                     by_seq[seq].flags.append(
                         f"aligned from {f.issue_type} {f.severity} to match segment {s0}")
                 link(f, s0, g)
+                align_fix(by_seq[seq], f, s0, g)
                 if _norm(f.span) == _norm(g.span) and _norm(f.fix) != _norm(g.fix):
                     by_seq[seq].flags.append(f"fix differs from segment {s0} ('{g.fix}')")
 
@@ -337,17 +397,22 @@ async def draft(store: JobStore, snap: Snapshot, model, checker=None, only: set[
             p = Proposal(seg.seq, revised=seg.original)
             if has_kana(seg.original):
                 p.flags.append("kept as the client asked, although the target contains kana")
+        elif fb and (fb.get("prepared") or {}).get("original") == seg.original:
+            # Prepared answer for an error the client confirmed on this exact original.
+            p = to_proposal(seg.seq, seg, fb["prepared"])
+            p.flags += check_proposal(p, seg, snap.profile)
         elif _trivial(seg) and not fb:
             p = Proposal(seg.seq, revised=seg.original)
         else:
             near = [n for n in segs[max(0, i - 2):i + 3] if n is not seg and abs(n.seq - seg.seq) <= 2]
             ex = [] if fb and fb.get("expect") else locked_examples(seg, locked)
-            key = hashlib.sha256((system_prompt(snap.profile, FIRST) + segment_prompt(seg, near, fb, ex)
+            known = confirmed_corrections(seg, feedback)
+            key = hashlib.sha256((system_prompt(snap.profile, FIRST) + segment_prompt(seg, near, fb, ex, known)
                                   + getattr(model, "model", "")).encode()).hexdigest()
             if key in cache:
                 p = Proposal.from_dict(cache[key])
             else:
-                p = await score_one(model, checker, seg, near, fb, snap.profile, ex)
+                p = await score_one(model, checker, seg, near, fb, snap.profile, ex, known)
                 failed = next((f for f in p.flags if f.startswith("NOT SCORED")), "")
                 streak = streak + 1 if failed else 0
                 if streak >= 10:
