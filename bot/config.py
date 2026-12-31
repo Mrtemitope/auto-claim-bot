@@ -48,3 +48,12 @@ SCORING_SCROLL_PAUSE_MS = int(os.getenv("SCORING_SCROLL_PAUSE_MS", "8000"))
 SCORING_WINDOW_MAX_SEQ_GAP = int(os.getenv("SCORING_WINDOW_MAX_SEQ_GAP", "25"))
 SCORING_SCROLL_MAX_ROUNDS = int(os.getenv("SCORING_SCROLL_MAX_ROUNDS", "3"))
 QA_SEGMENT_LOAD_MS = int(os.getenv("QA_SEGMENT_LOAD_MS", "8000"))
+# Review-first scoring (python -m bot.scoring).
+SCORING_DIR = os.getenv("SCORING_DIR", str(BASE_DIR / "data" / "scoring"))
+SCORING_REASONING_EFFORT = os.getenv("SCORING_REASONING_EFFORT", "medium")
+SCORING_CONCURRENCY = int(os.getenv("SCORING_CONCURRENCY", "4"))
+SCORING_MAX_TOKENS = int(os.getenv("SCORING_MAX_TOKENS", "6000"))
+SCORING_CHECK_MODEL = os.getenv("SCORING_CHECK_MODEL", "").strip()
+SCORING_STRICT_SPACING = os.getenv("SCORING_STRICT_SPACING", "false").lower() == "true"
+# When true, the main loop snapshots and drafts scoring jobs. It never writes to them.
+SCORING_AUTO_DRAFT = os.getenv("SCORING_AUTO_DRAFT", "false").lower() == "true"

@@ -1,0 +1,80 @@
+{
+ "201382093": {
+  "9": {
+   "note": "Client: the earlier Critical Addition for garbage characters was invalid; the target has no extra characters. Remove it and restore the original target.",
+   "expect": "none"
+  },
+  "11": {
+   "note": "Client: the earlier Critical Addition for garbage characters was invalid; the target has no extra characters. Remove it and restore the original target.",
+   "expect": "none"
+  },
+  "13": {
+   "note": "Client: the earlier Critical Addition for garbage characters was invalid; the target has no extra characters. Remove it and restore the original target.",
+   "expect": "none"
+  },
+  "17": {
+   "note": "Client: the earlier Critical Addition for garbage characters was invalid; the target has no extra characters. Remove it and restore the original target.",
+   "expect": "none"
+  },
+  "14": {
+   "note": "Client: an error was logged without a revised target. Provide a revised target or drop the error if the target is correct."
+  },
+  "18": {
+   "note": "Check: this target (an LED bulb) looked like the translation of segment 16 while the source is a microSDXC card."
+  },
+  "853": {
+   "note": "Client: the target adds '品牌旗舰店', which is not in the source. Flag it as a hallucination.",
+   "expect": "hallucination",
+   "evidence": "品牌旗舰店"
+  },
+  "1261": {
+   "note": "Client: the target adds a different drama title not in the source. Flag it as a hallucination.",
+   "expect": "hallucination"
+  },
+  "1059": {
+   "note": "Client: Mistranslation on 「ううーん、たまんねえ」.",
+   "expect": "error",
+   "type": "Mistranslation"
+  },
+  "1060": {
+   "note": "Client: repeats the Mistranslation in segment 1059 (「ううーん、たまんねえ」).",
+   "expect": "error",
+   "type": "Mistranslation",
+   "repeat_of": 1059
+  },
+  "1111": {
+   "note": "Client: error on マイナンバーカード.",
+   "expect": "error"
+  },
+  "1112": {
+   "note": "Client: repeats the マイナンバーカード error from segment 1111.",
+   "expect": "error",
+   "repeat_of": 1111
+  },
+  "1113": {
+   "note": "Client: repeats the マイナンバーカード error from segment 1111.",
+   "expect": "error",
+   "repeat_of": 1111
+  }
+ },
+ "201382099": {
+  "385": {
+   "note": "Client: the target adds '美nanoe', not in the source. Flag as hallucination. The client calls it a Mistranslation and gives the fix 'nanocare 电吹风机'.",
+   "expect": "hallucination",
+   "type": "Mistranslation",
+   "evidence": "美nanoe"
+  },
+  "386": {
+   "note": "Client: repeats the error in 385 for ヘアードライヤー ナノケア. Fix: nanocare 电吹风机.",
+   "expect": "error",
+   "type": "Mistranslation",
+   "repeat_of": 385
+  },
+  "387": {
+   "note": "Client: repeats the error in 385 for ヘアードライヤー ナノケア. Fix: nanocare 电吹风机.",
+   "expect": "error",
+   "type": "Mistranslation",
+   "repeat_of": 385
+  }
+ }
+}

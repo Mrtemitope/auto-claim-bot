@@ -22,7 +22,7 @@ Source: `C:\Users\HomePC\Downloads\CAT-Scoring-Tutorial.mp4` (~9 min). Frames ev
 4. Modal **Choose severity** — None | Minor | Major | Critical.
 5. Error card appears, e.g. `1: Mistranslation [Critical]`.
 6. Click **Add note** → type short note → **Save** (or Cancel).
-7. Move to the next segment. Repeat only when Groq says there is an error.
+7. Move to the next segment. Repeat for each error.
 
 Empty scorecard copy: *"The scorecard is empty. Select a segment and start adding errors."*
 
@@ -49,13 +49,4 @@ Error Log lists segments with colored tags (e.g. Segment 8 → Mistranslation). 
 
 ## Bot mapping
 
-| Step | Automation |
-| --- | --- |
-| Enter Scoring | Click bottom tab `Scoring` after editor loads |
-| Review | Groq + `scoring_rubric.txt` + `strings_fmtpe_core.md` on source/target (+ context note if readable) |
-| No error | Skip Add Error; next segment |
-| Error | Add Error → issue type → severity → note → Save |
-| Batch | 50 segments, then next 50 |
-| Finish | Existing Complete on jobs list after last batch |
-
-Detection of scoring jobs stays on the **Current Jobs** filename (`audit…` / `QA…`), not on the Scoring tab alone (MTPE editors may also show a Scoring tab).
+The automation lives in `bot/scoring/`; see `docs/SCORING.md`.

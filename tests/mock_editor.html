@@ -1,0 +1,98 @@
+<!doctype html>
+<!-- Imitation of the ATMS Web Editor, using the ids and classes of a saved scoring job. -->
+<html><head><meta charset="utf-8"><style>.tab-pane{display:none}.tab-pane.active{display:block}td{padding:4px;min-width:20px}</style></head>
+<body>
+<div id="mainMenuContainer" style="display:none"><a class="cmd-confirm">Confirm Segment</a><a class="cmd-go-to-segment">Go to Segment</a></div>
+<div id="notification-center"></div>
+<div id="left-panel">
+  <div id="top-panels"><div id="go-to-segment-panel" style="display:none"><input id="go-to-segment-number-input"></div>
+    <div id="context-note-container"></div>
+    <div id="reference-container"><table><tr><td class="note">LLM Output Validation Style Guide: x</td></tr></table></div></div>
+  <div id="translation-table-container"><table><thead><tr><th class="twe_table_head_source">Source: ja-jp</th><th class="twe_table_head_target">Target: zh-cn</th></tr></thead><tbody id="grid"></tbody></table></div>
+</div>
+<div id="right-panel">
+  <a id="cat-panel-tab" href="#c">CAT</a><a id="scoring-panel-tab" href="#s">Scoring</a>
+  <div id="cat-panel" class="tab-pane active"><div id="cat"><table><tbody id="catb"></tbody></table></div></div>
+  <div id="scoring-container-tab" class="tab-pane"><div id="scoring-container"></div></div>
+</div>
+<span id="status-bar-file-name">audit_test.xlf</span><span id="status-bar-segments-all"></span>
+<script>
+const S = window.SEGMENTS; let active = 1, view = 'Segment', writes = 0;
+const $ = (s) => document.querySelector(s);
+const esc = (t) => String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+const seg = () => S[active-1];
+const cell = (c, t) => `<td class="${c}"><div class="te_textarea_container"><div class="te_selection_container"></div><div class="te_text_container"><span class="te_txt">${esc(t)}</span></div></div></td>`;
+function grid() {
+  // Only a window of three rows is mounted, like the virtualized grid.
+  $('#grid').innerHTML = S.filter(s => Math.abs(s.n-active) <= 1).map(s =>
+    `<tr class="twe_segment${s.locked?' twe_locked':''}${s.n===active?' twe_active':''}" display-position="${s.n}"><td class="twe_position">${s.n}</td>${cell('twe_source',s.src)}${cell('twe_target',s.tgt)}`+
+    `<td class="twe_confirm_icon"><img src="/${s.errs.length?'remove':s.ok?'ok':'cancel'}.png"></td>`+
+    `<td class="twe_repetition_icon">${s.rep?`<img src="/${s.rep}.png" width="10" height="10">`:''}</td><td class="lock_icon">${s.locked?'<img src="/locked.png">':''}</td></tr>`).join('');
+}
+function cat() {
+  const s = seg();
+  $('#context-note-container').innerHTML = `<table><tr><td class="key">Key:</td><td class="value">k${s.n}</td></tr>${s.note?`<tr><td class="key">Note:</td><td class="value">${esc(s.note)}</td></tr>`:''}</table>`;
+  const rec = (type, score, a, b, meta, diff='') => `<tr class="record" data-type="${type}" data-score="${score}" data-source-text="${esc(a)}" data-target-text="${esc(b)}" data-metadata="${esc(meta)}" data-diff="${esc(diff)}"><td class="memory-result">${type==='tb'?score:'101'}</td></tr>`;
+  $('#catb').innerHTML = rec('tm','1.01',s.src,s.orig,'<div>Created: <span>17.12.2026 22:39</span></div><div>TM Name: <span>LLM Output TM - test</span></div>') +
+    (s.tb ? rec('tb','TB*',s.tb[0],s.tb[1],'<div>TB Name: <span>Global TB</span></div>','<ul><li>Definition: thing</li></ul>') : '');
+}
+function panel() {
+  const s = seg();
+  let h = `<button data-v="Job" ${view==='Job'?'disabled':''}>Job</button><button data-v="Segment" ${view==='Segment'?'disabled':''}>Segment</button>`;
+  if (view === 'Job') {
+    const hit = S.filter(x => x.errs.length);
+    h += hit.length ? `<table><tr><td>Totals</td><td></td><td>${hit.reduce((a,x)=>a+x.errs.length,0)}</td></tr></table>` + hit.map(x=>`<div>Segment ${x.n}</div>`).join('') : '<p>The scorecard is empty.</p>';
+  } else {
+    const shown = s.tgt === s.orig ? esc(s.tgt) : `<del>${esc(s.orig)}</del><ins>${esc(s.tgt)}</ins>`;
+    h += `<p data-testid="previous-target-text">${esc(s.orig)}</p><p data-testid="current-target-text"><span>${shown}</span></p><div data-testid="issues"><div><button id="add">Add Error</button></div>` +
+      (s.errs.length ? s.errs.map((e,i)=>`<div class="card"><div><span>${i+1}: ${e.t} </span><span>${e.s}</span><button data-del="${i}"><svg width="10" height="10"></svg></button></div><p>${esc(e.note)}</p></div>`).join('') : '<div>No errors</div>') + '</div>';
+  }
+  $('#scoring-container').innerHTML = h;
+}
+function go(n, where) {
+  active = n; grid(); cat(); panel();
+  if (where) {
+    const box = $(`tr[display-position="${n}"] td.${where} .te_selection_container`);
+    box.innerHTML = '<div class="te_cursor"><input></div>'; box.querySelector('input').focus();
+  }
+}
+function menu(items, next, search) {
+  const m = document.createElement('div'); m.className = 'menu';
+  m.innerHTML = (search?'<input placeholder="Start typing">':'') + items.map(i=>`<div role="menuitem">${i}</div>`).join('');
+  m.onclick = (e) => { if (e.target.getAttribute('role')) { m.remove(); next(e.target.textContent); } };
+  document.body.appendChild(m);
+}
+function confirmSeg() { seg().ok = true; writes++; go(Math.min(S.length, active+1)); }
+$('.cmd-confirm').onclick = confirmSeg;
+$('.cmd-go-to-segment').onclick = () => $('#go-to-segment-panel').style.display = 'block';
+$('#go-to-segment-number-input').onkeydown = (e) => { if (e.key==='Enter') { $('#go-to-segment-panel').style.display='none'; go(+e.target.value); } };
+for (const [t,p] of [['#cat-panel-tab','#cat-panel'],['#scoring-panel-tab','#scoring-container-tab']])
+  $(t).onclick = (e) => { e.preventDefault(); document.querySelectorAll('.tab-pane').forEach(x=>x.classList.remove('active')); $(p).classList.add('active'); };
+document.addEventListener('click', (e) => {
+  const td = e.target.closest('#grid td');
+  if (td) {
+    const n = +td.parentElement.getAttribute('display-position');
+    if (td.className === 'twe_repetition_icon') { S[n-1].rep = 'repetition_exception'; writes++; return go(n); }
+    return go(n, td.className);
+  }
+  if (e.target.dataset.v) { view = e.target.dataset.v; panel(); }
+  const del = e.target.closest('[data-del]');
+  if (del) { seg().errs.splice(+del.dataset.del,1); writes++; go(active); }
+  if (e.target.id === 'add') menu(['Addition','Mistranslation','Omission'], (t) => menu(['None','Minor','Major','Critical'], (s) => {
+    const f = document.createElement('div'); f.innerHTML = '<textarea placeholder="Type a note..."></textarea><button>Save</button>';
+    $('[data-testid="issues"]').appendChild(f);
+    f.querySelector('button').onclick = () => { seg().errs.push({t,s,note:f.querySelector('textarea').value}); writes++; go(active); };
+  }), true);
+});
+let selected = false;
+const setT = (t) => { seg().tgt = t; seg().ok = false; writes++; $('tr.twe_active .twe_target .te_txt').textContent = t; };
+document.addEventListener('keydown', (e) => {
+  if (!e.target.closest('.twe_target')) return;
+  if (e.ctrlKey && e.code==='KeyA') { selected = true; e.preventDefault(); }
+  else if (e.ctrlKey && e.key==='Enter') confirmSeg();
+  else if (e.key==='Backspace' && selected) { setT(''); selected = false; }
+});
+document.addEventListener('input', (e) => { if (e.target.closest('.twe_target')) { setT(seg().tgt + e.target.value); e.target.value=''; } });
+$('#status-bar-segments-all').textContent = S.length;
+go(1);
+</script></body></html>

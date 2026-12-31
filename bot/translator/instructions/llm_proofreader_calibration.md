@@ -1,7 +1,7 @@
 # LLM proofreader calibration (Development course)
 
 **Source:** Caro Serani — *We Should Work Together* / error categories module.  
-**Scope:** General training for **every scoring job** (with `scoring_rubric.txt` and `strings_fmtpe_core.md`).
+**Scope:** Reference only. The bot uses `bot/scoring/guides/`.
 
 Annotations from scoring feed the **LLM translation fine-tuning pipeline**. Consistent scoring helps scientists improve the LLM; inconsistent scoring makes that feedback useless. Inter-proofreader alignment in a recent experiment was **54%** — not good enough. Everyone must calibrate to the **same standard**.
 

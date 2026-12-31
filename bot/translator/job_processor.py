@@ -119,6 +119,10 @@ class JobProcessor:
             job_id = _job_id_from_url(href)
             if job_id and job_id in attempted:
                 continue
+            if not config.SCORING_AUTO_DRAFT and is_scoring_job(key):
+                attempted.add(key)
+                logger.info(f"Skipping scoring job (handled by python -m bot.scoring): {key}")
+                continue
 
             card_weighted = weighted_words_from_job_card(await self._row_text(button))
             tried_new = True
@@ -194,9 +198,9 @@ class JobProcessor:
 
             if await self._wait_for_editor():
                 title = await self.page.title()
-                kind = await detect_editor_kind(self.page)
+                kind = "scoring" if is_scoring_job(key) or is_scoring_job(title) else await detect_editor_kind(self.page)
                 if kind == "unknown":
-                    kind = "scoring" if is_scoring_job(key) else "mtpe"
+                    kind = "mtpe"
                 logger.info(f"Web Editor successfully loaded: {title} | kind={kind}")
                 return {
                     "key": key,
@@ -264,9 +268,9 @@ class JobProcessor:
 
         if ready and await self._wait_for_editor():
             title = await self.page.title()
-            kind = await detect_editor_kind(self.page)
+            kind = "scoring" if is_scoring_job(key) or is_scoring_job(title) else await detect_editor_kind(self.page)
             if kind == "unknown":
-                kind = "scoring" if is_scoring_job(key) else "mtpe"
+                kind = "mtpe"
             logger.info(f"Web Editor successfully loaded via Open All: {title} | kind={kind}")
             return {
                 "key": key,

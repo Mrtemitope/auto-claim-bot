@@ -8,12 +8,12 @@ You watch it from Telegram and the Streamlit dashboard. The browser does the cli
 
 | Piece | Role |
 | --- | --- |
-| **bot** (`python -m bot.main`) | Playwright worker: claim loop, MTPE processing, scoring branch, file logging |
+| **bot** (`python -m bot.main`) | Playwright worker: claim loop, MTPE processing, file logging |
 | **Control API** (`bot/control_server.py`, port **8765**) | Status and mode for the dashboard (`GET /health`, `GET /api/status`, `GET`/`POST /api/mode`) |
 | **Streamlit UI** (`control_ui/`, port **8501**) | Mode buttons, word progress, live log tail |
 | **DeepL** | JA → ZH drafts for ordinary MTPE jobs |
 | **Groq** | MTPE portal QA corrections (when the row is a real error) |
-| **xAI Grok** (`grok-4.3`) | Scoring / QMQ audit jobs (`bot/translator/scoring_job.py`) |
+| **xAI Grok** (`grok-4.3`) | Review-first scoring drafts (`python -m bot.scoring`) |
 | **Telegram** | Startup, claims, per-job results, session totals, errors |
 
 Shared mode state: `logs/bot_mode.json` via `bot/mode_manager.py`. Live snapshot for the UI: `logs/bot_status.json` via `bot/runtime_status.py`.
@@ -39,7 +39,7 @@ For each **ordinary MTPE** job, one pass does what a reviewer expects:
 9. Applies corrections, clicks **i** to ignore where appropriate, **Hide ignored**, confirms every segment, re-runs QA after confirm, and only then clicks **Complete**.
 10. Notifies Telegram and moves to the next job.
 
-**Scoring jobs** (filenames / types detected by `bot/translator/job_kind.py`) take a separate path: `bot/translator/scoring_job.py` uses the scoring instruction pack and **xAI Grok**, not the ordinary MTPE DeepL + Groq QA pipeline.
+**Scoring jobs** (detected by `bot/translator/job_kind.py`) are skipped by the main loop. Run `python -m bot.scoring` to snapshot the job, draft a review sheet, and apply only the rows you approve. See [docs/SCORING.md](docs/SCORING.md).
 
 ## Mode switching (three ways)
 
@@ -164,6 +164,7 @@ The other PC needs a screen if `HEADLESS=false`. Your phone can use Telegram and
 | `DEEPL_API_KEY` | DeepL |
 | `GROQ_API_KEY` | Groq (MTPE QA) |
 | `XAI_API_KEY`, `XAI_MODEL` | xAI (scoring; default model `grok-4.3`) |
+| `SCORING_*` | Scoring options, see `docs/SCORING.md` |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Telegram |
 | `HEADLESS` | `true` on servers/Docker |
 | `CONTROL_PORT` | API port (default `8765`) |
@@ -263,7 +264,7 @@ bot/translator/guidelines.json       MTPE rules for QA
 bot/translator/guidelines_manager.py
 bot/translator/job_processor.py      open job, complete, list nav
 bot/translator/job_kind.py           MTPE vs scoring classification
-bot/translator/scoring_job.py        scoring / QMQ path (xAI)
+bot/scoring/                         review-first scoring workflow (xAI)
 bot/translator/segment_processor.py  extract, fill, confirm, locked tolerance
 bot/translator/qa_automation.py      Run QA, false-positive filter, Groq fix
 bot/translator/notifier.py           per-job Telegram + session summary
@@ -273,6 +274,7 @@ control_ui/requirements.txt
 docker-compose.yml                   bot + dashboard services
 Dockerfile                           bot worker image
 docs/DEPLOY.md                       extended deploy notes
+docs/SCORING.md                      scoring workflow
 scripts/run-streamlit.ps1            local UI helper (Windows)
 app.py                               legacy Tk launcher (optional)
 ```
