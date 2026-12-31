@@ -227,15 +227,13 @@
     // Report the rows on screen; with `move`, first scroll the grid one step toward `seq`.
     scroll: ({ seq, move }) => {
       const rows = () => [...document.querySelectorAll('tr.twe_segment')];
-      let c = document.querySelector('#translation-table-container');
-      const scrolls = (el) => {
-        if (!el) return false;
-        const o = getComputedStyle(el).overflowY;
-        return (o === 'auto' || o === 'scroll') && el.scrollHeight > el.clientHeight + 4;
-      };
-      if (!scrolls(c)) {
-        c = rows()[0] && rows()[0].parentElement;
-        while (c && c !== document.body && !scrolls(c)) c = c.parentElement;
+      // Walk up from a target cell, the same scroller the older editor code used.
+      const anchor = document.querySelector('.twe_target') || rows()[0];
+      let c = anchor && anchor.parentElement;
+      while (c && c !== document.body) {
+        const o = getComputedStyle(c).overflowY;
+        if ((o === 'auto' || o === 'scroll') && c.scrollHeight > c.clientHeight + 4) break;
+        c = c.parentElement;
       }
       if (!c || c === document.body) return null;
       const box = c.getBoundingClientRect();
@@ -269,10 +267,17 @@
         seen = view();
       }
       if (!seen.length) return null;
+      const target = seq ? rowFor(seq) : null;
+      const targetVisible = !!(target && seen.includes(target));
+      // The editor keeps empty placeholder rows at the edge of the window. Those
+      // must not count as "this screen has not loaded", or scrolling never advances.
+      const inner = seen.length > 2 ? seen.slice(1, -1) : seen;
       return {
         moved: Math.abs(c.scrollTop - before) > 1,
         first: seqOf(seen[0]), last: seqOf(seen[seen.length - 1]),
-        pending: seen.some((r) => !mounted(r)),
+        target_visible: targetVisible,
+        target_loaded: !!(target && mounted(target)),
+        pending: targetVisible ? !mounted(target) : inner.some((r) => !mounted(r)),
       };
     },
     ready: () => !!document.querySelector('tr.twe_segment:not(.twe_inactive) .te_txt'),

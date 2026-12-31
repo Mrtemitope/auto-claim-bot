@@ -29,6 +29,21 @@ function load() {
   const a = Math.floor(c.scrollTop/40), b = a + 20;
   S.forEach(s => { if (s.n >= a-5 && s.n <= b) loaded.add(s.n); });
   document.querySelectorAll('tr.twe_inactive').forEach(r => { const n=+r.getAttribute('display-position'); if (loaded.has(n)) r.outerHTML = line(S[n-1]); });
+  if (M.edges) {
+    // The live grid leaves an empty placeholder on the first and last visible row.
+    const box = c.getBoundingClientRect();
+    const vis = [...document.querySelectorAll('tr.twe_segment')].filter(r => {
+      const b = r.getBoundingClientRect();
+      return b.bottom > box.top && b.top < box.bottom;
+    });
+    for (const r of vis) {
+      const b = r.getBoundingClientRect();
+      if (b.top >= box.top + 2 && b.bottom <= box.bottom - 2) continue;
+      if (r.classList.contains('twe_inactive')) continue;
+      const n = +r.getAttribute('display-position');
+      r.outerHTML = `<tr class="twe_segment twe_inactive" style="height:40px" display-position="${n}"><td class="twe_position">${n}</td></tr>`;
+    }
+  }
 }
 function grid() {
   if (M.persist) sessionStorage.setItem('S', JSON.stringify(M.drop && !sessionStorage.getItem('dropped') ? window.ORIG : S));
