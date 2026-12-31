@@ -249,9 +249,12 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         except Exception as exc:
             await self.pw.stop()
             self.skipTest(f"no browser: {exc}")
+        await self.open(ROWS)
+
+    async def open(self, rows, **mode):
         page = await self.browser.new_page()
         html = (Path(__file__).parent / "mock_editor.html").read_text(encoding="utf-8")
-        html = html.replace("<script>", f"<script>window.SEGMENTS={json.dumps(ROWS)};</script><script>")
+        html = html.replace("<script>", f"<script>window.SEGMENTS={json.dumps(rows)};window.MODE={json.dumps(mode)};</script><script>")
         await page.route("**/*", lambda r: r.fulfill(content_type="text/html", body=html) if "/job/" in r.request.url else r.abort())
         await page.goto("https://editor.test/job/123")
         self.page, self.ed = page, Editor(page, settle_ms=10, wait_ms=3000)
@@ -272,7 +275,7 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by[3].terms[0].priority, "TB*")
 
         await self.page.evaluate("""document.getElementById('notification-center').innerHTML =
-            '<div class="alert alert-error"><span class="message">Saving segments #3 on the server has failed.</span></div>'""")
+            '<div class="alert alert-error"><span class="message">Something failed.</span></div>'""")
         props = [Proposal(2, [], "狗2"), prop(3, wrong="狗"), prop(4, repeat_of=3)]
         props[1].revised, props[2].revised = "猫3", "猫4"
         res = await apply_all(self.ed, self.store, s, props)
@@ -287,6 +290,22 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         await self.page.evaluate("SEGMENTS[4].tgt='手动'")
         with self.assertRaises(EditorError):
             await apply_one(self.ed, self.store, by[5], prop(5))
+
+
+    async def test_scrolls_to_distant_segments(self):
+        await self.open([row(n) for n in range(1, 201)], scroll=True)
+        self.assertEqual((await self.ed.focus(150))["current"], "狗150")
+        self.assertIsNone(await self.page.evaluate("window.jumped || null"))
+
+    async def test_dropped_save_is_written_again(self):
+        await self.open([row(1, tgt="坏1"), row(2)], persist=True, drop=True)
+        s = snap(seg(1, source="猫1", current="坏1", original="狗1"))
+        res = await apply_all(self.ed, self.store, s, [Proposal(1, [], "狗1")])
+        self.assertEqual(res["applied"], [1], res)
+        self.assertEqual((await self.page.evaluate("SEGMENTS"))[0]["tgt"], "狗1")
+        # A later run also rewrites a change the server lost.
+        await self.page.evaluate("SEGMENTS[0].tgt='坏1'; go(1)")
+        self.assertEqual(await apply_one(self.ed, self.store, s.segments[0], Proposal(1, [], "狗1")), "applied")
 
 
 class MainLoop(unittest.IsolatedAsyncioTestCase):

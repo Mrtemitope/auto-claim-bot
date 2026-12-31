@@ -224,11 +224,49 @@
     rows: () => [...document.querySelectorAll('tr.twe_segment')].map(readRow),
     row: (seq) => { const r = rowFor(seq); return r ? readRow(r) : null; },
     html: (sel) => { const e = document.querySelector(sel); return e ? e.outerHTML : ''; },
-    scroll: () => {
-      const c = document.querySelector('#translation-table-container');
-      if (!c) return false;
-      const b = c.scrollTop; c.scrollTop = b + Math.max(200, c.clientHeight * 0.8); return c.scrollTop > b;
+    // Report the rows on screen; with `move`, first scroll the grid one step toward `seq`.
+    scroll: ({ seq, move }) => {
+      const all = [...document.querySelectorAll('tr.twe_segment')];
+      let c = all[0] && all[0].parentElement;
+      while (c && c !== document.body) {
+        const o = getComputedStyle(c).overflowY;
+        if ((o === 'auto' || o === 'scroll') && c.scrollHeight > c.clientHeight + 4) break;
+        c = c.parentElement;
+      }
+      if (!c || c === document.body) return null;
+      const box = c.getBoundingClientRect();
+      const view = () => {
+        let lo = 0, hi = all.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (all[mid].getBoundingClientRect().bottom <= box.top) lo = mid + 1; else hi = mid;
+        }
+        const seen = [];
+        for (let i = lo; i < all.length && all[i].getBoundingClientRect().top < box.bottom; i++) seen.push(all[i]);
+        return seen;
+      };
+      let seen = view();
+      if (!seen.length) return null;
+      const before = c.scrollTop;
+      if (move) {
+        const first = seqOf(seen[0]), last = seqOf(seen[seen.length - 1]);
+        const step = Math.max(150, c.clientHeight * 0.7);
+        const target = rowFor(seq);
+        let delta = seq > last ? step : seq < first ? -step : 0;
+        if (delta && target) {
+          const want = target.getBoundingClientRect().top - box.top - box.height / 3;
+          if (Math.abs(want) < step * 1.5) delta = want;
+        }
+        c.scrollTop = before + delta;
+        seen = view();
+      }
+      return {
+        moved: Math.abs(c.scrollTop - before) > 1,
+        first: seqOf(seen[0]), last: seqOf(seen[seen.length - 1]),
+        pending: seen.some((r) => r.classList.contains('twe_inactive')),
+      };
     },
+    ready: () => !!document.querySelector('tr.twe_segment:not(.twe_inactive) .te_txt'),
     command: (sel) => { const e = document.querySelector(sel); if (!e) return false; e.click(); return true; },
   };
 })()

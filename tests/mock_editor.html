@@ -17,17 +17,29 @@
 </div>
 <span id="status-bar-file-name">audit_test.xlf</span><span id="status-bar-segments-all"></span>
 <script>
-const S = window.SEGMENTS; let active = 1, view = 'Segment', writes = 0;
+const M = window.MODE || {};
+const S = (M.persist && JSON.parse(sessionStorage.getItem('S') || 'null')) || window.SEGMENTS; window.SEGMENTS = S; let active = 1, view = 'Segment', writes = 0;
 const $ = (s) => document.querySelector(s);
 const esc = (t) => String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
 const seg = () => S[active-1];
 const cell = (c, t) => `<td class="${c}"><div class="te_textarea_container"><div class="te_selection_container"></div><div class="te_text_container"><span class="te_txt">${esc(t)}</span></div></div></td>`;
+const loaded = new Set();
+function load() {
+  const c = $('#translation-table-container');
+  const a = Math.floor(c.scrollTop/40), b = a + 20;
+  S.forEach(s => { if (s.n >= a-5 && s.n <= b) loaded.add(s.n); });
+  document.querySelectorAll('tr.twe_inactive').forEach(r => { const n=+r.getAttribute('display-position'); if (loaded.has(n)) r.outerHTML = line(S[n-1]); });
+}
 function grid() {
+  if (M.persist) sessionStorage.setItem('S', JSON.stringify(M.drop && !sessionStorage.getItem('dropped') ? window.ORIG : S));
   // Only a window of three rows is mounted, like the virtualized grid.
-  $('#grid').innerHTML = S.filter(s => Math.abs(s.n-active) <= 1).map(s =>
-    `<tr class="twe_segment${s.locked?' twe_locked':''}${s.n===active?' twe_active':''}" display-position="${s.n}"><td class="twe_position">${s.n}</td>${cell('twe_source',s.src)}${cell('twe_target',s.tgt)}`+
+  $('#grid').innerHTML = (M.scroll ? S : S.filter(s => Math.abs(s.n-active) <= 1)).map(line).join('');
+}
+function line(s) {
+  if (M.scroll && !loaded.has(s.n)) return `<tr class="twe_segment twe_inactive" style="height:40px" display-position="${s.n}"><td class="twe_position">${s.n}</td></tr>`;
+  return `<tr style="height:40px" class="twe_segment${s.locked?' twe_locked':''}${s.n===active?' twe_active':''}" display-position="${s.n}"><td class="twe_position">${s.n}</td>${cell('twe_source',s.src)}${cell('twe_target',s.tgt)}`+
     `<td class="twe_confirm_icon"><img src="/${s.errs.length?'remove':s.ok?'ok':'cancel'}.png"></td>`+
-    `<td class="twe_repetition_icon">${s.rep?`<img src="/${s.rep}.png" width="10" height="10">`:''}</td><td class="lock_icon">${s.locked?'<img src="/locked.png">':''}</td></tr>`).join('');
+    `<td class="twe_repetition_icon">${s.rep?`<img src="/${s.rep}.png" width="10" height="10">`:''}</td><td class="lock_icon">${s.locked?'<img src="/locked.png">':''}</td></tr>`;
 }
 function cat() {
   const s = seg();
@@ -62,7 +74,10 @@ function menu(items, next, search) {
   m.onclick = (e) => { if (e.target.getAttribute('role')) { m.remove(); next(e.target.textContent); } };
   document.body.appendChild(m);
 }
-function confirmSeg() { seg().ok = true; writes++; go(Math.min(S.length, active+1)); }
+function confirmSeg() {
+  if (M.drop && !sessionStorage.getItem('dropped')) $('#notification-center').innerHTML = `<div class="alert-error"><span class="message">Saving segments #${active} on the server has failed.</span></div>`;
+  seg().ok = true; writes++; go(Math.min(S.length, active+1));
+}
 $('.cmd-confirm').onclick = confirmSeg;
 $('.cmd-go-to-segment').onclick = () => $('#go-to-segment-panel').style.display = 'block';
 $('#go-to-segment-number-input').onkeydown = (e) => { if (e.key==='Enter') { $('#go-to-segment-panel').style.display='none'; go(+e.target.value); } };
@@ -94,5 +109,14 @@ document.addEventListener('keydown', (e) => {
 });
 document.addEventListener('input', (e) => { if (e.target.closest('.twe_target')) { setT(seg().tgt + e.target.value); e.target.value=''; } });
 $('#status-bar-segments-all').textContent = S.length;
+window.ORIG = JSON.parse(JSON.stringify(S));
+if (M.drop && sessionStorage.getItem('S')) sessionStorage.setItem('dropped', '1');
+if (M.scroll) {
+  const c = $('#translation-table-container');
+  c.style.cssText = 'height:300px;overflow-y:auto';
+  c.onscroll = () => setTimeout(load, 30);
+  $('.cmd-go-to-segment').onclick = () => { window.jumped = true; };
+  load();
+}
 go(1);
 </script></body></html>

@@ -53,6 +53,7 @@ SCORING_DIR = os.getenv("SCORING_DIR", str(BASE_DIR / "data" / "scoring"))
 SCORING_REASONING_EFFORT = os.getenv("SCORING_REASONING_EFFORT", "medium")
 SCORING_CONCURRENCY = int(os.getenv("SCORING_CONCURRENCY", "4"))
 SCORING_MAX_TOKENS = int(os.getenv("SCORING_MAX_TOKENS", "6000"))
+SCORING_LOAD_WAIT_MS = int(os.getenv("SCORING_LOAD_WAIT_MS", "5000"))  # per scroll step
 SCORING_CHECK_MODEL = os.getenv("SCORING_CHECK_MODEL", "").strip()
 SCORING_STRICT_SPACING = os.getenv("SCORING_STRICT_SPACING", "false").lower() == "true"
 # When true, the main loop snapshots and drafts scoring jobs. It never writes to them.

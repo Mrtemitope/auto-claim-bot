@@ -6,6 +6,7 @@ import re
 
 from loguru import logger
 
+from .. import config
 from .model import LoggedError, Term
 from .recover import squash
 from .taxonomy import GUIDES, canonical_type
@@ -40,6 +41,8 @@ class Editor:
         self.wait = wait_ms
         self._cat_hidden_ok: bool | None = None
         self._seen_warning = ""
+        self.save_warnings: set[int] = set()
+        self.load_ms = config.SCORING_LOAD_WAIT_MS if settle_ms >= 500 else settle_ms * 20
 
     async def js(self, fn: str, arg=None):
         return await self.page.evaluate(f"(arg) => {{ const d = {_DOM}; return d.{fn}(arg); }}", arg)
@@ -59,6 +62,8 @@ class Editor:
     async def check_session(self) -> None:
         # The editor's "Saving segments ... failed" banner shows up even when edits are kept.
         msg = await self.js("failure")
+        for group in re.findall(r"Saving segments? ([#\d,\s]+)", msg or ""):
+            self.save_warnings |= {int(n) for n in re.findall(r"\d+", group)}
         if msg and msg != self._seen_warning:
             self._seen_warning = msg
             logger.warning(f"Ignoring editor warning: {msg}")
@@ -95,28 +100,77 @@ class Editor:
         await box.press("Enter")
         return True
 
+    async def _scroll_to(self, seq: int) -> dict | None:
+        """Move through the grid a screen at a time, letting each screen load."""
+        look = lambda move=False: self.js("scroll", {"seq": seq, "move": move})
+
+        async def settled():
+            v = await look()
+            return v if v and not v["pending"] else None
+
+        v = await look()
+        if not v:
+            return None
+        if abs(seq - v["first"]) > 50:
+            logger.info(f"Scrolling from segment {v['first']} to {seq}...")
+        stalls = slow = 0
+        for n in range(1, 3000):
+            v = await look(True)
+            if not v:
+                return None
+            r = await self._loaded(seq)
+            if r:
+                return r
+            if v["first"] <= seq <= v["last"]:
+                r = await self.until(lambda: self._loaded(seq), self.load_ms * 3)
+                if r:
+                    return r
+                stalls += 1
+                if stalls >= 2:
+                    return None
+                # Nudge the grid so the editor asks for these rows again.
+                await self.js("scroll", {"seq": max(1, v["first"] - 1) if v["first"] > 1 else v["last"] + 1, "move": True})
+                await self.pause(self.settle)
+                continue
+            if not v["moved"]:
+                stalls += 1
+                if stalls > 3:
+                    return None
+                await self.pause(self.load_ms)
+                continue
+            stalls = 0
+            await self.pause(min(250, self.settle))
+            v = await look() or v
+            if v["pending"] and slow < 3:
+                slow = 0 if await self.until(settled, self.load_ms) else slow + 1
+            if n % 40 == 0:
+                logger.info(f"Scrolling to segment {seq} (now at {v['first']})")
+        return None
+
     async def reveal(self, seq: int) -> dict:
         r = await self._loaded(seq)
         if r:
             return r
+        r = await self._scroll_to(seq)
+        if r:
+            await self.pause(self.settle)
+            return await self._loaded(seq) or r
         if await self.jump(seq):
-            r = await self.until(lambda: self._loaded(seq))
+            r = await self.until(lambda: self._loaded(seq), max(self.wait, self.load_ms * 4))
             if r:
                 return r
-        # Fallback: scroll the grid until the row mounts.
-        for _ in range(400):
-            if not await self.js("scroll"):
-                await self.pause(self.settle)
-                r = await self._loaded(seq)
-                if r or not await self.js("scroll"):
-                    break
-            await self.pause(150)
-            r = await self._loaded(seq)
-            if r:
-                break
-        if not r:
-            raise EditorError(f"segment {seq} did not load")
-        return r
+        raise EditorError(f"segment {seq} did not load")
+
+    async def reload(self) -> None:
+        accept = lambda d: d.accept()
+        self.page.on("dialog", accept)
+        try:
+            await self.page.reload(wait_until="domcontentloaded", timeout=45000)
+        finally:
+            self.page.remove_listener("dialog", accept)
+        if not await self.until(lambda: self.js("ready"), 45000):
+            raise EditorError("the editor did not come back after reloading")
+        self._seen_warning = ""
 
     async def focus(self, seq: int, cell: str = "twe_source") -> dict:
         await self.reveal(seq)
@@ -292,6 +346,7 @@ class Editor:
         if not await self.until(written, 3000):
             now = await self.row(seq)
             raise EditorError(f"segment {seq}: target did not take the text (got {now and now['current']!r})")
+        await self.pause(self.settle)
         await self.check_session()
 
     async def _cursor_in(self, seq: int) -> bool:
@@ -317,6 +372,7 @@ class Editor:
             await self.js("command", "a.cmd-confirm")
             if not await self.until(done, 5000):
                 raise EditorError(f"segment {seq} was not confirmed")
+        await self.pause(self.settle * 2)
         await self.check_session()
 
     async def _confirm_dialog(self) -> None:

@@ -172,7 +172,10 @@ async def apply_one(ed: Editor, store: JobStore, seg: Segment, p: Proposal) -> s
     elif last:
         prior = [LoggedError(**e) for e in last["errors"]]
         if row["current"] != last["target"] or not matches(live, prior):
-            raise EditorError("segment was changed in the portal after it was applied; left alone")
+            if not _not_saved(store, seg, row["current"], live, prior):
+                raise EditorError(f"segment was changed in the portal after it was applied; left alone "
+                                  f"(target now {row['current']!r}, {len(live)} errors)")
+            logger.warning(f"Segment {seg.seq}: the earlier write was not kept by the server; writing it again")
     elif row["current"] != seg.current or _key(live) != _key(seg.errors):
         raise EditorError("segment was changed in the portal after the snapshot; left alone")
 
@@ -198,6 +201,15 @@ async def apply_one(ed: Editor, store: JobStore, seg: Segment, p: Proposal) -> s
     await ed.check_session()
     store.journal(seq=seg.seq, event="done", target=p.revised, errors=[asdict(e) for e in want])
     return "applied"
+
+
+def _not_saved(store: JobStore, seg: Segment, target: str, live: list[LoggedError], prior: list[LoggedError]) -> bool:
+    """True when the server dropped the last write and the segment is back where it started."""
+    start = _last_event(store, seg.seq, "start")
+    if not start or target != start["target"]:
+        return False
+    old = [LoggedError(**e) for e in start["errors"]]
+    return _key(live) == _key(old) or matches(live, prior)
 
 
 def _key(errors: list[LoggedError]):
@@ -232,12 +244,12 @@ async def _check_first(ed: Editor, p: Proposal) -> None:
                 raise EditorError(f"segment {f.repeat_of} has no matching error for this repeat")
 
 
-def _last_event(store: JobStore, seq: int) -> dict | None:
+def _last_event(store: JobStore, seq: int, event: str | None = None) -> dict | None:
     last = None
     if store.journal_path.exists():
         for line in store.journal_path.read_text(encoding="utf-8").splitlines():
             e = json.loads(line)
-            if e["seq"] == seq:
+            if e["seq"] == seq and (event is None or e["event"] == event):
                 last = e
     return last
 
@@ -271,7 +283,43 @@ async def apply_all(ed: Editor, store: JobStore, snap: Snapshot, proposals: list
             if streak >= 3:
                 logger.error("Stopping after 3 failures in a row")
                 break
+    await _verify_saved(ed, store, by_seq, {p.seq: p for p in proposals}, result)
     return result
+
+
+async def _verify_saved(ed: Editor, store: JobStore, by_seq, props, result, retry: bool = True) -> None:
+    """Reload and recheck segments the editor warned about, since the grid can show unsaved text."""
+    if not result["applied"]:
+        return
+    await ed.pause(ed.settle * 4)
+    await ed.check_session()
+    suspect = sorted(ed.save_warnings & set(result["applied"]))
+    if not suspect:
+        return
+    ed.save_warnings = set()
+    logger.info("Reloading the editor to confirm segments " + ", ".join(map(str, suspect)) + " were saved")
+    try:
+        await ed.reload()
+    except Exception as exc:
+        logger.warning(f"Could not recheck saved segments: {exc}")
+        return
+    again = []
+    for seq in suspect:
+        try:
+            if retry:
+                if await apply_one(ed, store, by_seq[seq], props[seq]) == "applied":
+                    again.append(seq)
+            else:
+                row = await ed.focus(seq)
+                if row["current"] != props[seq].revised or not matches(to_errors(await ed.read_scoring(seq)), desired(props[seq])):
+                    raise EditorError("the server did not keep this change; edit it by hand in the portal")
+        except Exception as exc:
+            result["applied"].remove(seq)
+            result["failed"][seq] = str(exc)
+            logger.error(f"Segment {seq} failed: {exc}")
+    if again:
+        ed.save_warnings |= set(again)
+        await _verify_saved(ed, store, by_seq, props, result, retry=False)
 
 
 async def make_draft(store: JobStore, snap, only=None) -> None:
