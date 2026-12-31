@@ -100,50 +100,73 @@ class Editor:
         await box.press("Enter")
         return True
 
-    async def _scroll_to(self, seq: int) -> dict | None:
-        """Move through the grid a screen at a time, letting each screen load."""
-        look = lambda move=False: self.js("scroll", {"seq": seq, "move": move})
+    async def _screen_ready(self):
+        v = await self.js("scroll", {"seq": 0, "move": False})
+        return v if v and not v["pending"] else None
 
-        async def settled():
-            v = await look()
-            return v if v and not v["pending"] else None
+    async def _wait_screen(self, seq: int) -> dict | None:
+        """Stay on this screen until its rows mount, or the wait runs out."""
+        v = await self.js("scroll", {"seq": seq, "move": False})
+        if not v or not v["pending"]:
+            return v
+        ready = await self.until(self._screen_ready, self.load_ms)
+        if ready:
+            return ready
+        # The editor sometimes drops a fetch. A small nudge asks for the rows again.
+        logger.info(f"Waiting for segments {v['first']}-{v['last']} to load")
+        back = max(1, v["first"] - 1) if v["first"] > 1 else v["last"] + 1
+        await self.js("scroll", {"seq": back, "move": True})
+        await self.pause(self.settle)
+        # Scroll back to the screen that was loading, not onward to the distant target.
+        anchor = v["first"] if seq >= v["first"] else v["last"]
+        await self.js("scroll", {"seq": anchor, "move": True})
+        return await self.until(self._screen_ready, self.load_ms * 2) or await self.js("scroll", {"seq": seq, "move": False})
+
+    async def _scroll_to(self, seq: int) -> dict | None:
+        """Move through the grid a short step at a time, and wait for each screen to load."""
+        look = lambda move=False: self.js("scroll", {"seq": seq, "move": move})
 
         v = await look()
         if not v:
             return None
-        if abs(seq - v["first"]) > 50:
+        if abs(seq - v["first"]) > 30:
             logger.info(f"Scrolling from segment {v['first']} to {seq}...")
-        stalls = slow = 0
-        for n in range(1, 3000):
-            v = await look(True)
-            if not v:
-                return None
+        stalls = 0
+        for n in range(1, 4000):
             r = await self._loaded(seq)
             if r:
                 return r
-            if v["first"] <= seq <= v["last"]:
-                r = await self.until(lambda: self._loaded(seq), self.load_ms * 3)
+            v = await self._wait_screen(seq) or v
+            r = await self._loaded(seq)
+            if r:
+                return r
+            if v and v.get("pending"):
+                stalls += 1
+                if stalls > 4:
+                    return None
+                continue
+            if v and v["first"] <= seq <= v["last"]:
+                r = await self.until(lambda: self._loaded(seq), self.load_ms * 4)
                 if r:
                     return r
                 stalls += 1
-                if stalls >= 2:
+                if stalls >= 3:
                     return None
-                # Nudge the grid so the editor asks for these rows again.
-                await self.js("scroll", {"seq": max(1, v["first"] - 1) if v["first"] > 1 else v["last"] + 1, "move": True})
+                await self.js("scroll", {"seq": max(1, seq - 2), "move": True})
                 await self.pause(self.settle)
                 continue
-            if not v["moved"]:
+            before = (v or {}).get("first")
+            v = await look(True)
+            if not v:
+                return None
+            if not v["moved"] and v["first"] == before:
                 stalls += 1
-                if stalls > 3:
+                if stalls > 4:
                     return None
                 await self.pause(self.load_ms)
                 continue
             stalls = 0
-            await self.pause(min(250, self.settle))
-            v = await look() or v
-            if v["pending"] and slow < 3:
-                slow = 0 if await self.until(settled, self.load_ms) else slow + 1
-            if n % 40 == 0:
+            if n % 15 == 0:
                 logger.info(f"Scrolling to segment {seq} (now at {v['first']})")
         return None
 
@@ -155,8 +178,13 @@ class Editor:
         if r:
             await self.pause(self.settle)
             return await self._loaded(seq) or r
+        # Go to Segment can land on the row before the editor has filled it in.
         if await self.jump(seq):
-            r = await self.until(lambda: self._loaded(seq), max(self.wait, self.load_ms * 4))
+            await self.pause(max(self.settle, self.load_ms))
+            r = await self.until(lambda: self._loaded(seq), self.load_ms * 4)
+            if r:
+                return r
+            r = await self._scroll_to(seq)
             if r:
                 return r
         raise EditorError(f"segment {seq} did not load")
