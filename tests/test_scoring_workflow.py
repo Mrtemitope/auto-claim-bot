@@ -13,11 +13,11 @@ from openpyxl import load_workbook
 from bot.scoring.editor import Editor, EditorError
 from bot.scoring.model import Finding, LoggedError, Proposal, Segment, Snapshot, Term
 from bot.scoring.recover import load_originals, resolve_original
-from bot.scoring.scorer import draft
+from bot.scoring.scorer import check_name_consistency, draft, to_proposal
 from bot.scoring.sheet import read_sheet, write_sheet
 from bot.scoring.store import JobStore
 from bot.scoring.taxonomy import citations, detect_profile
-from bot.scoring.validate import build_comment, check_proposal, check_repeats
+from bot.scoring.validate import build_comment, check_proposal, check_repeats, review_flags
 from bot.scoring.workflow import _left_by_bot, apply_all, apply_one, take_snapshot
 
 WHY = "The target says dog instead of cat, which misleads the reader."
@@ -120,6 +120,29 @@ class Drafting(StoreCase):
         out = asyncio.run(draft(self.store, snap(seg()), FakeModel([BAD])))
         self.assertEqual(out[0].findings, [])
         self.assertTrue(out[0].flags[0].startswith("NOT SCORED"))
+
+    def test_client_cleared_segment_keeps_original(self):
+        s = seg(9, source="マルキョウ", current="丸京", original="マルキョウ")
+        model = FakeModel([GOOD])
+        with patch("bot.scoring.scorer.load_feedback", return_value={"9": {"note": "restore", "expect": "none"}}):
+            out = asyncio.run(draft(self.store, snap(s), model))
+        self.assertEqual((out[0].findings, out[0].revised, model.calls), ([], "マルキョウ", []))
+        self.assertEqual(out[0].client_note, "restore")
+
+    def test_name_and_termbase_checks(self):
+        s = seg(source="守屋よしの×松永あかりです", original="是守屋よしの×松永あかり")
+        f = finding(span="守屋よしの×松永あかり", wrong="守屋よしの×松永あかり", fix="守屋佳乃×松永明里", severity="Minor")
+        p = Proposal(1, [f], "是" + f.fix)
+        self.assertIn("without an Untranslated", review_flags(p, s)[0])
+        f.issue_type = "Untranslated"
+        self.assertIn("several elements", review_flags(p, s)[0])
+        a = prop(1, issue_type="Untranslated", span="よしの", fix="佳乃")
+        b = prop(2, issue_type="Untranslated", span="よしの", fix="吉野")
+        check_name_consistency([a, b])
+        self.assertEqual(a.flags, [])
+        self.assertIn("segment 1", b.flags[0])
+        tb = {"errors": [{**GOOD["errors"][0], "issue_type": "Inconsistent with termbase"}], "revised_target": "有猫"}
+        self.assertEqual(to_proposal(1, seg(), tb).findings[0].rule, "LV-6.1")
 
     def test_disagreement_is_flagged(self):
         out = asyncio.run(draft(self.store, snap(seg()), FakeModel([GOOD]), FakeModel([{"errors": []}])))

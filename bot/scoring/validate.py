@@ -138,6 +138,23 @@ def suspicions(seg: Segment) -> list[str]:
     return out
 
 
+def _kana_flags(p: Proposal, seg: Segment) -> list[str]:
+    """Leftover Japanese should be its own Untranslated error per element."""
+    out = []
+    left = set(KANA.findall(prose(p.revised)))
+    gone = {k for k in KANA.findall(prose(seg.original)) if k not in left}
+    whole = one_line(seg.source) == one_line(seg.original)
+    for f in p.findings:
+        kind = canonical_type(f.issue_type)
+        covered = [k for k in KANA.findall(f.wrong or f.span) if k in gone]
+        if kind == "Untranslated" and not whole and len(set(covered)) > 1 \
+                and re.search(r"[×&＆、,，/／・]|\s", f.span.strip()):
+            out.append(f"one Untranslated error may cover several elements: '{f.span}'")
+    if gone and not any(canonical_type(f.issue_type) == "Untranslated" for f in p.findings):
+        out.append("Japanese was replaced without an Untranslated error: " + " ".join(sorted(gone))[:60])
+    return out
+
+
 def review_flags(p: Proposal, seg: Segment) -> list[str]:
     """Soft warnings for the reviewer."""
     out = []
@@ -148,6 +165,8 @@ def review_flags(p: Proposal, seg: Segment) -> list[str]:
             out.append("Critical severity proposed")
         if canonical_type(f.issue_type) in ("Do not translate", "Retained factual error", "Ambiguous source content"):
             out.append(f"rare category {f.issue_type}")
+    if p.findings:
+        out += _kana_flags(p, seg)
     if p.findings and has_kana(p.revised) and not any(f.kana_exception for f in p.findings):
         out.append("revised target still contains kana")
     if p.findings and seg.has_tags:

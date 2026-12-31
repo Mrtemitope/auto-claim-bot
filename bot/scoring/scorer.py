@@ -38,7 +38,16 @@ _RULES = """Output rules:
 - hallucination: true for invented facts or unrelated output, whatever the category.
 - Do not mention repeated errors; code handles that.
 - Fixes must be Chinese. Leave kana only when a proper noun genuinely has to stay, and explain in kana_exception.
-- uncertain: use it when you cannot decide. Do not guess silently."""
+- uncertain: use it when you cannot decide. Do not guess silently.
+- why: explain only this one mistake. For Inconsistent with termbase, say which TB* term was required and what was used; do not add an Addition argument and do not log a second error for the same term.
+- Major needs a real change in meaning that misleads the reader. Wording, style and spelling choices are Minor at most.
+- Do not invent a rationale. If the only problem is leftover Japanese, say that.
+
+Japanese names and leftover kana:
+- Personal names: if kana in a person's name stays in the target, log Untranslated, Minor, rule ZH-6.1. Render the kana with Chinese characters matching the sound, or use the TB entry. Log one error per separate name. Reuse the rendering from surrounding segments when the same name appears there.
+- If the whole segment is untranslated, log a single Untranslated error covering it.
+- An existing Chinese rendering of a name is acceptable when it plausibly matches the sound (for example 伊东 for イトー). Do not swap it for another plausible spelling unless a TB entry or a well-established official form requires it.
+- Brands, shops and companies in kana: use the TB entry or an official mainland China name you are sure of. If neither exists, do not invent Chinese characters and do not log an error; mention the brand in "uncertain"."""
 
 
 def system_prompt(profile: str, role: str) -> str:
@@ -59,7 +68,8 @@ def system_prompt(profile: str, role: str) -> str:
 FIRST = ("You are a careful MQM reviewer. Read the source and target fully before deciding. "
          "Record every genuine error and nothing else.")
 SECOND = ("You are an independent second reviewer auditing a colleague's proposal. Remove invented, "
-          "preferential or duplicated errors. Add genuine errors that were missed. Correct category, "
+          "preferential or duplicated errors. Add a missed error only when it is clearly wrong under the "
+          "guidelines; otherwise raise it in uncertain. Correct category, "
           "severity, reasoning and the fix. Return the final answer in the same shape.")
 
 
@@ -99,11 +109,14 @@ def to_proposal(seq: int, seg: Segment, data: dict) -> Proposal:
         if not isinstance(e, dict):
             raise ModelError("error entry is not an object")
         kind = canonical_type(_s(e.get("issue_type"))) or _s(e.get("issue_type"))
+        rule = _s(e.get("rule")).upper()
+        if kind == "Inconsistent with termbase" and not rule:
+            rule = "LV-6.1"
         findings.append(Finding(
             issue_type=kind,
             severity=canonical_severity(_s(e.get("severity"))) or _s(e.get("severity")),
             span=_s(e.get("span")), why=_s(e.get("why")), fix=_s(e.get("fix")),
-            wrong=_s(e.get("wrong")), rule=_s(e.get("rule")).upper(),
+            wrong=_s(e.get("wrong")), rule=rule,
             hallucination=e.get("hallucination") is True or kind == "MT hallucination",
             kana_exception=_s(e.get("kana_exception")),
         ))
@@ -244,13 +257,23 @@ async def link_repeats(model, proposals: list[Proposal], feedback: dict) -> None
                     by_seq[seq].flags.append(f"fix differs from segment {s0} ('{g.fix}')")
 
 
+def check_name_consistency(proposals: list[Proposal]) -> None:
+    """Flag the same leftover Japanese being rendered in different ways."""
+    seen: dict[str, tuple[int, str]] = {}
+    for p in sorted(proposals, key=lambda p: p.seq):
+        for f in p.findings:
+            if f.issue_type != "Untranslated" or not has_kana(f.span):
+                continue
+            first = seen.setdefault(_norm(f.span), (p.seq, f.fix))
+            if first[0] != p.seq and _norm(first[1]) != _norm(f.fix):
+                p.flags.append(f"fix differs from segment {first[0]} ('{first[1]}')")
+
+
 def check_feedback(p: Proposal, seg: Segment, fb: dict) -> None:
     p.client_note = fb["note"]
     expect = fb.get("expect")
     if fb.get("evidence") and fb["evidence"] not in seg.original:
         p.flags.append(f"original target lacks '{fb['evidence']}' named by the client; the true original may be missing")
-    if expect == "none" and p.findings:
-        p.flags.append("client called the earlier error invalid; confirm this new one is real")
     if expect in ("error", "hallucination") and not p.findings:
         p.flags.append("client expects an error here but none was proposed")
     if expect == "hallucination" and p.findings and not any(f.hallucination for f in p.findings):
@@ -279,7 +302,12 @@ async def draft(store: JobStore, snap: Snapshot, model, checker=None, only: set[
             return Proposal(seg.seq, revised=seg.current)
         if seg.problem:
             return Proposal(seg.seq, revised=seg.original, flags=[f"NOT SCORED: {seg.problem}"])
-        if _trivial(seg) and not fb:
+        if fb and fb.get("expect") == "none":
+            # The client asked for the original target back.
+            p = Proposal(seg.seq, revised=seg.original)
+            if has_kana(seg.original):
+                p.flags.append("kept as the client asked, although the target contains kana")
+        elif _trivial(seg) and not fb:
             p = Proposal(seg.seq, revised=seg.original)
         else:
             near = [n for n in segs[max(0, i - 2):i + 3] if n is not seg and abs(n.seq - seg.seq) <= 2]
@@ -317,6 +345,7 @@ async def draft(store: JobStore, snap: Snapshot, model, checker=None, only: set[
             t.cancel()
         write_json(store.cache_path, cache)
     await link_repeats(checker, proposals, feedback)
+    check_name_consistency(proposals)
     by_seq = snap.by_seq()
     for p in proposals:
         if str(p.seq) in feedback:
