@@ -297,6 +297,12 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.ed.focus(150))["current"], "狗150")
         self.assertIsNone(await self.page.evaluate("window.jumped || null"))
 
+    async def test_waits_for_rows_that_load_slowly(self):
+        await self.open([row(n) for n in range(1, 201)], scroll=True, slow=True)
+        self.ed.load_ms = 800
+        self.assertEqual((await self.ed.focus(150))["current"], "狗150")
+        self.assertIsNone(await self.page.evaluate("window.jumped || null"))
+
     async def test_dropped_save_is_written_again(self):
         await self.open([row(1, tgt="坏1"), row(2)], persist=True, drop=True)
         s = snap(seg(1, source="猫1", current="坏1", original="狗1"))

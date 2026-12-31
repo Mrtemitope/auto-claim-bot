@@ -30,7 +30,7 @@
     const repImg = rep && rep.querySelector('img');
     return {
       seq: seqOf(row),
-      loaded: !row.classList.contains('twe_inactive'),
+      loaded: !row.classList.contains('twe_inactive') && !!row.querySelector('.te_txt'),
       active: row.classList.contains('twe_active'),
       locked: row.classList.contains('twe_locked') || !!row.querySelector('.lock_icon img'),
       // remove.png is the red X the editor shows on segments that carry an error.
@@ -226,16 +226,22 @@
     html: (sel) => { const e = document.querySelector(sel); return e ? e.outerHTML : ''; },
     // Report the rows on screen; with `move`, first scroll the grid one step toward `seq`.
     scroll: ({ seq, move }) => {
-      const all = [...document.querySelectorAll('tr.twe_segment')];
-      let c = all[0] && all[0].parentElement;
-      while (c && c !== document.body) {
-        const o = getComputedStyle(c).overflowY;
-        if ((o === 'auto' || o === 'scroll') && c.scrollHeight > c.clientHeight + 4) break;
-        c = c.parentElement;
+      const rows = () => [...document.querySelectorAll('tr.twe_segment')];
+      let c = document.querySelector('#translation-table-container');
+      const scrolls = (el) => {
+        if (!el) return false;
+        const o = getComputedStyle(el).overflowY;
+        return (o === 'auto' || o === 'scroll') && el.scrollHeight > el.clientHeight + 4;
+      };
+      if (!scrolls(c)) {
+        c = rows()[0] && rows()[0].parentElement;
+        while (c && c !== document.body && !scrolls(c)) c = c.parentElement;
       }
       if (!c || c === document.body) return null;
       const box = c.getBoundingClientRect();
       const view = () => {
+        const all = rows();
+        if (!all.length) return [];
         let lo = 0, hi = all.length - 1;
         while (lo < hi) {
           const mid = (lo + hi) >> 1;
@@ -245,12 +251,14 @@
         for (let i = lo; i < all.length && all[i].getBoundingClientRect().top < box.bottom; i++) seen.push(all[i]);
         return seen;
       };
+      const mounted = (r) => !r.classList.contains('twe_inactive') && !!r.querySelector('.te_txt');
       let seen = view();
       if (!seen.length) return null;
       const before = c.scrollTop;
       if (move) {
         const first = seqOf(seen[0]), last = seqOf(seen[seen.length - 1]);
-        const step = Math.max(150, c.clientHeight * 0.7);
+        // A short step keeps the next rows inside the window the editor is already fetching.
+        const step = Math.max(80, c.clientHeight * 0.35);
         const target = rowFor(seq);
         let delta = seq > last ? step : seq < first ? -step : 0;
         if (delta && target) {
@@ -260,10 +268,11 @@
         c.scrollTop = before + delta;
         seen = view();
       }
+      if (!seen.length) return null;
       return {
         moved: Math.abs(c.scrollTop - before) > 1,
         first: seqOf(seen[0]), last: seqOf(seen[seen.length - 1]),
-        pending: seen.some((r) => r.classList.contains('twe_inactive')),
+        pending: seen.some((r) => !mounted(r)),
       };
     },
     ready: () => !!document.querySelector('tr.twe_segment:not(.twe_inactive) .te_txt'),

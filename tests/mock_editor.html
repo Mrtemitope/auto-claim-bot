@@ -114,7 +114,12 @@ if (M.drop && sessionStorage.getItem('S')) sessionStorage.setItem('dropped', '1'
 if (M.scroll) {
   const c = $('#translation-table-container');
   c.style.cssText = 'height:300px;overflow-y:auto';
-  c.onscroll = () => setTimeout(load, 30);
+  let loadTimer = null;
+  c.onscroll = () => {
+    // A fast scroll cancels the fetch, so rows only fill in after the grid stays put.
+    clearTimeout(loadTimer);
+    loadTimer = setTimeout(load, M.slow ? 180 : 30);
+  };
   $('.cmd-go-to-segment').onclick = () => { window.jumped = true; };
   load();
 }
