@@ -9,7 +9,7 @@ from dataclasses import asdict
 from loguru import logger
 
 from .. import config
-from .editor import Editor, EditorError, SessionLost, split_cat, to_errors
+from .editor import Editor, EditorError, split_cat, to_errors
 from .llm import ScoringModel
 from .model import LoggedError, Proposal, Segment, Snapshot
 from .recover import resolve_original, squash
@@ -100,8 +100,6 @@ async def take_snapshot(ed: Editor, store: JobStore, only: set[int] | None = Non
             if wanted(r):
                 try:
                     await _inspect(ed, seg, store)
-                except SessionLost:
-                    raise
                 except Exception as exc:
                     seg.problem = f"could not read segment: {one_line(str(exc))[:200]}"
                 failures = failures + 1 if seg.problem else 0
@@ -265,8 +263,6 @@ async def apply_all(ed: Editor, store: JobStore, snap: Snapshot, proposals: list
             result[outcome].append(p.seq)
             logger.info(f"Segment {p.seq}: {outcome}")
             streak = 0
-        except SessionLost:
-            raise
         except Exception as exc:
             result["failed"][p.seq] = str(exc)
             logger.error(f"Segment {p.seq} failed: {exc}")

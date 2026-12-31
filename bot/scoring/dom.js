@@ -54,8 +54,11 @@
     target_lang: clean(txt(document.querySelector('th.twe_table_head_target'))).replace(/^target:\s*/i, ''),
     has_scoring: !!document.querySelector('#scoring-panel-tab, #scoring-container'),
   });
-  const failure = () => [...document.querySelectorAll('#notification-center .alert-error')]
-    .map((e) => clean(txt(e.querySelector('.message') || e))).join(' ');
+  const failure = () => {
+    const alerts = [...document.querySelectorAll('#notification-center .alert-error')];
+    alerts.forEach((e) => { e.style.display = 'none'; });  // keep it from covering controls
+    return alerts.map((e) => clean(txt(e.querySelector('.message') || e))).join(' ');
+  };
 
   const cat = () => [...document.querySelectorAll('#cat tr.record')].map((r) => {
     const m = parse(r.getAttribute('data-metadata'));

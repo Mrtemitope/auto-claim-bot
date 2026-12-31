@@ -271,6 +271,8 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((by[3].original, by[3].current, by[3].context), ("狗3", "坏3", "Note: be brief"))
         self.assertEqual(by[3].terms[0].priority, "TB*")
 
+        await self.page.evaluate("""document.getElementById('notification-center').innerHTML =
+            '<div class="alert alert-error"><span class="message">Saving segments #3 on the server has failed.</span></div>'""")
         props = [Proposal(2, [], "狗2"), prop(3, wrong="狗"), prop(4, repeat_of=3)]
         props[1].revised, props[2].revised = "猫3", "猫4"
         res = await apply_all(self.ed, self.store, s, props)

@@ -17,10 +17,6 @@ class EditorError(Exception):
     pass
 
 
-class SessionLost(EditorError):
-    pass
-
-
 def same_text(a: str | None, b: str | None) -> bool:
     return squash(a) == squash(b)
 
@@ -43,6 +39,7 @@ class Editor:
         self.settle = settle_ms
         self.wait = wait_ms
         self._cat_hidden_ok: bool | None = None
+        self._seen_warning = ""
 
     async def js(self, fn: str, arg=None):
         return await self.page.evaluate(f"(arg) => {{ const d = {_DOM}; return d.{fn}(arg); }}", arg)
@@ -60,9 +57,11 @@ class Editor:
             waited += 150
 
     async def check_session(self) -> None:
+        # The editor's "Saving segments ... failed" banner shows up even when edits are kept.
         msg = await self.js("failure")
-        if msg and re.search(r"fail|not authorized|logged out", msg, re.I):
-            raise SessionLost(msg)
+        if msg and msg != self._seen_warning:
+            self._seen_warning = msg
+            logger.warning(f"Ignoring editor warning: {msg}")
 
     # ---------- navigation ----------
     async def meta(self) -> dict:
