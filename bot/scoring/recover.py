@@ -44,14 +44,17 @@ def resolve_original(seg: Segment) -> None:
     prev = seg.previous if seg.previous and seg.previous.strip() else None
     tms = llm_tm_candidates(seg)
 
+    # "Previous" in the Scoring panel can hold an earlier edit, so the LLM Output TM wins.
     if prev is not None and squash(prev) != cur:
-        seg.original, seg.origin = prev, "scoring panel (Previous)"
         same = [t for t in tms if squash(t) == squash(prev)]
         if same:
-            seg.original = same[0]
-        elif tms:
-            seg.origin_warning = f"Previous and the LLM Output TM disagree; TM has: {tms[0]}"
-        return
+            seg.original, seg.origin = same[0], "scoring panel (Previous)"
+            return
+        if not tms:
+            seg.original, seg.origin = prev, "scoring panel (Previous)"
+            seg.origin_warning = ("original comes only from Previous, which may be an earlier edit; "
+                                  "confirm it or supply the original with --originals")
+            return
     if tms:
         if any(squash(t) == cur for t in tms):
             seg.original, seg.origin = seg.current, "unchanged (matches LLM Output TM)"

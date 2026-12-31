@@ -15,7 +15,7 @@ from loguru import logger
 from .. import config
 from .editor import Editor, EditorError
 from .llm import ModelUnavailable
-from .recover import load_originals
+from .recover import load_originals, resolve_original
 from .sheet import read_sheet
 from .store import JobStore
 from .workflow import apply_all, job_id_from, make_draft, take_snapshot
@@ -93,6 +93,9 @@ async def cmd_draft(a, store: JobStore) -> int:
         raise Stop(f"{store.sheet_path} exists. Use --replace to archive it and draft again.")
     if a.profile:
         snap.profile = a.profile
+    for seg in snap.segments:
+        if seg.origin != "originals file":
+            resolve_original(seg)  # snapshots taken earlier pick up the current rules
     if a.originals:
         n = load_originals(a.originals, snap)
         print(f"Loaded {n} original targets from {a.originals}")

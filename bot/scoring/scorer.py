@@ -42,6 +42,10 @@ _RULES = """Output rules:
 - why: explain only this one mistake. For Inconsistent with termbase, say which TB* term was required and what was used; do not add an Addition argument and do not log a second error for the same term.
 - Major needs a real change in meaning that misleads the reader. Wording, style and spelling choices are Minor at most.
 - Do not invent a rationale. If the only problem is leftover Japanese, say that.
+- Never write citation ids such as CORE-4.4 inside "why".
+- Currency: an amount written with the Chinese currency word (1,000 日元) is acceptable. Do not convert it to ¥.
+- Characters that are valid Simplified Chinese words (for example 女子) are not Untranslated just because Japanese uses them too.
+- Locked segments are reference context. When a locked segment (nearby or in similar_locked_segments) renders the same source wording the same way, treat that rendering as accepted and do not flag it, unless a fitting TB* term or a context note requires otherwise.
 
 Japanese names and leftover kana:
 - Personal names: if kana in a person's name stays in the target, log Untranslated, Minor, rule ZH-6.1. Render the kana with Chinese characters matching the sound, or use the TB entry. Log one error per separate name. Reuse the rendering from surrounding segments when the same name appears there.
@@ -78,7 +82,24 @@ def _terms(seg: Segment) -> list[dict]:
              "forbidden": t.forbidden, "details": t.details[:500]} for t in seg.terms[:12]]
 
 
-def segment_prompt(seg: Segment, neighbors: list[Segment], fb: dict | None) -> str:
+def _bigrams(s: str) -> set[str]:
+    s = _norm(prose(s))
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def locked_examples(seg: Segment, locked: list[Segment], limit: int = 3) -> list[dict]:
+    """Locked segments elsewhere in the job that share wording with this one."""
+    mine = _bigrams(seg.source)
+    scored = []
+    for n in locked:
+        common = len(mine & _bigrams(n.source))
+        if common >= 3:
+            scored.append((common, n))
+    scored.sort(key=lambda x: (-x[0], abs(x[1].seq - seg.seq)))
+    return [{"source": n.source[:200], "target": n.current[:200]} for _, n in scored[:limit]]
+
+
+def segment_prompt(seg: Segment, neighbors: list[Segment], fb: dict | None, examples=None) -> str:
     data = {
         "segment": seg.seq,
         "source": seg.source,
@@ -86,11 +107,14 @@ def segment_prompt(seg: Segment, neighbors: list[Segment], fb: dict | None) -> s
         "context_note": seg.context,
         "termbase": _terms(seg),
         "surrounding_segments": [
-            {"segment": n.seq, "source": n.source[:300], "target": (n.original or n.current)[:300]}
+            {"segment": n.seq, "source": n.source[:300], "target": (n.original or n.current)[:300],
+             **({"locked": True} if n.locked else {})}
             for n in neighbors
         ],
         "automatic_hints": suspicions(seg),
     }
+    if examples:
+        data["similar_locked_segments"] = examples
     if fb:
         data["client_feedback"] = fb["note"]
     return json.dumps(data, ensure_ascii=False, indent=1)
@@ -112,10 +136,15 @@ def to_proposal(seq: int, seg: Segment, data: dict) -> Proposal:
         rule = _s(e.get("rule")).upper()
         if kind == "Inconsistent with termbase" and not rule:
             rule = "LV-6.1"
+        why = _s(e.get("why"))
+        for cid in re.findall(r"\b(?:CORE|ZH|LV)-\d+(?:\.\d+)?", why):
+            if cid in citations():
+                rule = rule or cid
+                why = why.replace(cid, citations()[cid])
         findings.append(Finding(
             issue_type=kind,
             severity=canonical_severity(_s(e.get("severity"))) or _s(e.get("severity")),
-            span=_s(e.get("span")), why=_s(e.get("why")), fix=_s(e.get("fix")),
+            span=_s(e.get("span")), why=why, fix=_s(e.get("fix")),
             wrong=_s(e.get("wrong")), rule=rule,
             hallucination=e.get("hallucination") is True or kind == "MT hallucination",
             kana_exception=_s(e.get("kana_exception")),
@@ -158,8 +187,8 @@ def _signature(p: Proposal):
     return sorted((f.issue_type, f.severity) for f in p.findings)
 
 
-async def score_one(model, checker, seg: Segment, neighbors, fb, profile: str) -> Proposal:
-    user = segment_prompt(seg, neighbors, fb)
+async def score_one(model, checker, seg: Segment, neighbors, fb, profile: str, examples=None) -> Proposal:
+    user = segment_prompt(seg, neighbors, fb, examples)
     try:
         first = await _ask_valid(model, system_prompt(profile, FIRST), user, seg, profile)
     except ModelError as exc:
@@ -293,6 +322,7 @@ async def draft(store: JobStore, snap: Snapshot, model, checker=None, only: set[
     feedback = load_feedback(snap.job_id)
     cache = read_json(store.cache_path, {})
     segs = sorted(snap.segments, key=lambda s: s.seq)
+    locked = [s for s in segs if s.locked and s.current.strip()]
     done = streak = 0
 
     async def work(i: int, seg: Segment) -> Proposal:
@@ -311,12 +341,13 @@ async def draft(store: JobStore, snap: Snapshot, model, checker=None, only: set[
             p = Proposal(seg.seq, revised=seg.original)
         else:
             near = [n for n in segs[max(0, i - 2):i + 3] if n is not seg and abs(n.seq - seg.seq) <= 2]
-            key = hashlib.sha256((system_prompt(snap.profile, FIRST) + segment_prompt(seg, near, fb)
+            ex = [] if fb and fb.get("expect") else locked_examples(seg, locked)
+            key = hashlib.sha256((system_prompt(snap.profile, FIRST) + segment_prompt(seg, near, fb, ex)
                                   + getattr(model, "model", "")).encode()).hexdigest()
             if key in cache:
                 p = Proposal.from_dict(cache[key])
             else:
-                p = await score_one(model, checker, seg, near, fb, snap.profile)
+                p = await score_one(model, checker, seg, near, fb, snap.profile, ex)
                 failed = next((f for f in p.flags if f.startswith("NOT SCORED")), "")
                 streak = streak + 1 if failed else 0
                 if streak >= 10:

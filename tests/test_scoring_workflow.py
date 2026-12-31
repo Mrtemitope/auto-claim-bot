@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from bot.scoring.editor import Editor, EditorError
 from bot.scoring.model import Finding, LoggedError, Proposal, Segment, Snapshot, Term
 from bot.scoring.recover import load_originals, resolve_original
-from bot.scoring.scorer import check_name_consistency, draft, to_proposal
+from bot.scoring.scorer import check_name_consistency, locked_examples, draft, to_proposal
 from bot.scoring.sheet import read_sheet, write_sheet
 from bot.scoring.store import JobStore
 from bot.scoring.taxonomy import citations, detect_profile
@@ -86,6 +86,9 @@ class Rules(unittest.TestCase):
         s = seg(current="有猫", previous="有猫", tm_matches=[tm], errors=[LoggedError("Mistranslation", "Major")])
         resolve_original(s)
         self.assertEqual((s.original, s.origin), ("有狗", "LLM Output TM"))
+        s.current, s.previous = "有狗", "有猫"  # Previous holds an earlier edit
+        resolve_original(s)
+        self.assertEqual((s.original, s.origin_warning), ("有狗", ""))
         s.tm_matches = []
         resolve_original(s)
         self.assertTrue(s.origin_warning)
@@ -143,6 +146,12 @@ class Drafting(StoreCase):
         self.assertIn("segment 1", b.flags[0])
         tb = {"errors": [{**GOOD["errors"][0], "issue_type": "Inconsistent with termbase"}], "revised_target": "有猫"}
         self.assertEqual(to_proposal(1, seg(), tb).findings[0].rule, "LV-6.1")
+        tb = {"errors": [{**GOOD["errors"][0], "why": "Wrong per CORE-4.2 here."}], "revised_target": "有猫"}
+        f = to_proposal(1, seg(), tb).findings[0]
+        self.assertEqual(f.rule, "CORE-4.2")
+        self.assertNotIn("CORE-4.2", f.why)
+        ref = seg(4, source="## クーポンコード：A", current="## 促销优惠码：A", locked=True)
+        self.assertEqual(len(locked_examples(seg(source="クーポンコード：B"), [ref, seg(5, locked=True)])), 1)
 
     def test_disagreement_is_flagged(self):
         out = asyncio.run(draft(self.store, snap(seg()), FakeModel([GOOD]), FakeModel([{"errors": []}])))
